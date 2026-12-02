@@ -570,6 +570,113 @@ void tinygemm_kernel(
   }
 }
 
+template <typename scalar_t, int64_t MAX_M>
+void tinygemm_multi_group_kernel(
+    scalar_t* C,
+    float* C_temp,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int8_t* dqB_tmp,
+    int64_t M,
+    int64_t K,
+    int64_t lda,
+    int64_t ldc_f,
+    int64_t ldc_s,
+    int64_t num_k_blocks,
+    int64_t block_per_group,
+    bool store_out,
+    bool do_dequant) {
+#if defined(CPU_CAPABILITY_AVX512)
+  constexpr int64_t kBlockChunkSize = 4;
+  constexpr int64_t kBlockN = block_size_n();
+  alignas(64) int32_t group_acc[kBlockChunkSize][MAX_M * kBlockN];
+  const float* scale_ptrs[kBlockChunkSize];
+  const int32_t* compensation_ptrs[kBlockChunkSize];
+  const int64_t block_stride = kBlockN * (K / 2 + sizeof(int32_t));
+  const __m512i va_zp = _mm512_set1_epi32(kActZp);
+
+  for (int64_t block_start = 0; block_start < num_k_blocks; block_start += kBlockChunkSize) {
+    const int64_t block_count = std::min(kBlockChunkSize, num_k_blocks - block_start);
+    for (int64_t block = 0; block < block_count; ++block) {
+      const int64_t block_index = block_start + block;
+      const int64_t group_index = block_index / block_per_group;
+      const uint8_t* block_weight = B + block_index * block_stride;
+      const int8_t* block_qzeros = qzeros_b + group_index * kBlockN;
+      int8_t* block_dqB = dqB_tmp + block_index * K * kBlockN;
+      compensation_ptrs[block] = reinterpret_cast<const int32_t*>(block_weight + K * kBlockN / 2);
+      scale_ptrs[block] = scales_b + group_index * kBlockN;
+      if (do_dequant) {
+        _dequant_weight_zp_only<kBlockN, kBlockN / 2>(block_weight, block_dqB, block_qzeros, K);
+      }
+      at::native::cpublas::brgemm(
+          M,
+          kBlockN,
+          K,
+          lda,
+          kBlockN /*ldb*/,
+          kBlockN /*ldc*/,
+          false /* add_C */,
+          const_cast<uint8_t*>(A + block_index * K),
+          block_dqB,
+          group_acc[block],
+          true /* is_vnni */);
+    }
+
+    for (int64_t m = 0; m < M; ++m) {
+      const __m512 va_scale = _mm512_set1_ps(scales_a[m]);
+      for (int64_t n = 0; n < kBlockN; n += 16) {
+        __m512 accumulator = _mm512_loadu_ps(C_temp + m * ldc_f + n);
+        for (int64_t block = 0; block < block_count; ++block) {
+          __m512i value = _mm512_loadu_si512(group_acc[block] + m * kBlockN + n);
+          const __m512i block_compensation = _mm512_loadu_si512(compensation_ptrs[block] + n);
+          value = _mm512_sub_epi32(value, _mm512_mullo_epi32(block_compensation, va_zp));
+          __m512 value_f = _mm512_mul_ps(_mm512_cvtepi32_ps(value), va_scale);
+          value_f = _mm512_mul_ps(value_f, _mm512_loadu_ps(scale_ptrs[block] + n));
+          accumulator = _mm512_add_ps(accumulator, value_f);
+        }
+        _mm512_storeu_ps(C_temp + m * ldc_f + n, accumulator);
+      }
+    }
+  }
+
+  if (store_out) {
+    for (int64_t m = 0; m < M; ++m) {
+      copy_stub<scalar_t>(C + m * ldc_s, C_temp + m * ldc_f, kBlockN);
+    }
+  }
+#else
+  TORCH_CHECK(false, "tinygemm_multi_group_kernel: AVX-512 is required");
+#endif
+}
+
+#define INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(TYPE, MAX_M) \
+  template void tinygemm_multi_group_kernel<TYPE, MAX_M>(      \
+      TYPE * C,                                                \
+      float* C_temp,                                           \
+      const uint8_t* A,                                        \
+      const float* scales_a,                                   \
+      const uint8_t* B,                                        \
+      const float* scales_b,                                   \
+      const int8_t* qzeros_b,                                  \
+      int8_t* dqB_tmp,                                         \
+      int64_t M,                                               \
+      int64_t K,                                               \
+      int64_t lda,                                             \
+      int64_t ldc_f,                                           \
+      int64_t ldc_s,                                           \
+      int64_t num_k_blocks,                                    \
+      int64_t block_per_group,                                 \
+      bool store_out,                                          \
+      bool do_dequant)
+
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::BFloat16, 32);
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::BFloat16, 64);
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::Half, 32);
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::Half, 64);
+
 #define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE) \
   template void tinygemm_kernel<TYPE>(      \
       TYPE * C,                             \

@@ -2,7 +2,7 @@
 #include "gemm.h"
 #include "moe.h"
 
-template <typename scalar_t>
+template <typename scalar_t, int64_t BLOCK_M>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic0,
@@ -32,7 +32,6 @@ void fused_experts_int4_w4a8_kernel_impl(
     int64_t topk,
     int64_t num_tokens_post_pad,
     CPUActMethod activation) {
-  constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
   // stage 0: quantize input to uint8, [M, K]
@@ -95,52 +94,90 @@ void fused_experts_int4_w4a8_kernel_impl(
       const int64_t offset = offsets[mb];
       fill_stub(C0, 0.f, m_size * BLOCK_N);
       fill_stub(C1, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
+      if (use_brgemm) {
+        tinygemm_multi_group_kernel<scalar_t, BLOCK_M>(
             ic0 + offset * 2 * N + nb * BLOCK_N,
             C0,
-            A + kci * _block_k,
+            A,
             As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            B + nb * Kc * block_stride,
+            Bs + nb * BLOCK_N * num_groups,
+            Bz + nb * BLOCK_N * num_groups,
+            dqB_tmp1,
             m_size,
             _block_k,
             K,
             BLOCK_N,
             2 * N,
-            kci == Kc - 1,
-            use_brgemm,
+            Kc,
+            block_per_group,
+            true,
             do_dequant);
+      } else {
+        for (int kci = 0; kci < Kc; ++kci) {
+          int32_t* compensation_ptr = (int32_t*)(void*)(B + (nb * Kc + kci) * block_stride + _block_k * BLOCK_N / 2);
+          tinygemm_kernel<scalar_t>(
+              ic0 + offset * 2 * N + nb * BLOCK_N,
+              C0,
+              A + kci * _block_k,
+              As,
+              B + (nb * Kc + kci) * block_stride,
+              Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              compensation_ptr,
+              dqB_tmp1 + kci * _block_k * BLOCK_N,
+              m_size,
+              _block_k,
+              K,
+              BLOCK_N,
+              2 * N,
+              kci == Kc - 1,
+              use_brgemm,
+              do_dequant);
+        }
       }
 
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
+      if (use_brgemm) {
+        tinygemm_multi_group_kernel<scalar_t, BLOCK_M>(
             ic0 + offset * 2 * N + nb1 * BLOCK_N,
             C1,
-            A + kci * _block_k,
+            A,
             As,
-            B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
-            dqB_tmp2 + kci * _block_k * BLOCK_N,
+            B + nb1 * Kc * block_stride,
+            Bs + nb1 * BLOCK_N * num_groups,
+            Bz + nb1 * BLOCK_N * num_groups,
+            dqB_tmp2,
             m_size,
             _block_k,
             K,
             BLOCK_N,
             2 * N,
-            kci == Kc - 1,
-            use_brgemm,
+            Kc,
+            block_per_group,
+            true,
             do_dequant);
+      } else {
+        for (int kci = 0; kci < Kc; ++kci) {
+          int32_t* compensation_ptr = (int32_t*)(void*)(B + (nb1 * Kc + kci) * block_stride + _block_k * BLOCK_N / 2);
+          tinygemm_kernel<scalar_t>(
+              ic0 + offset * 2 * N + nb1 * BLOCK_N,
+              C1,
+              A + kci * _block_k,
+              As,
+              B + (nb1 * Kc + kci) * block_stride,
+              Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              compensation_ptr,
+              dqB_tmp2 + kci * _block_k * BLOCK_N,
+              m_size,
+              _block_k,
+              K,
+              BLOCK_N,
+              2 * N,
+              kci == Kc - 1,
+              use_brgemm,
+              do_dequant);
+        }
       }
     });
 
@@ -203,28 +240,47 @@ void fused_experts_int4_w4a8_kernel_impl(
       const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
       const float* __restrict__ As = As_tmp + offsets[mb];
       fill_stub(C2, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
-            nullptr, /*store_out is false*/
+      if (use_brgemm) {
+        tinygemm_multi_group_kernel<scalar_t, BLOCK_M>(
+            nullptr,
             C2,
-            A + kci * _block_k,
+            A,
             As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))),
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*zeros_b*/,
-            compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
+            B + nb * Kc * block_stride,
+            Bs + nb * BLOCK_N * num_groups,
+            Bz + nb * BLOCK_N * num_groups,
+            dqB_tmp1,
             m_size,
             _block_k,
             IC,
             BLOCK_N,
             BLOCK_N,
+            Kc,
+            block_per_group,
             false,
-            use_brgemm,
             do_dequant);
+      } else {
+        for (int kci = 0; kci < Kc; ++kci) {
+          int32_t* compensation_ptr = (int32_t*)(void*)(B + (nb * Kc + kci) * block_stride + _block_k * BLOCK_N / 2);
+          tinygemm_kernel<scalar_t>(
+              nullptr,
+              C2,
+              A + kci * _block_k,
+              As,
+              B + (nb * Kc + kci) * block_stride,
+              Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N,
+              compensation_ptr,
+              dqB_tmp1 + kci * _block_k * BLOCK_N,
+              m_size,
+              _block_k,
+              IC,
+              BLOCK_N,
+              BLOCK_N,
+              false,
+              use_brgemm,
+              do_dequant);
+        }
       }
 
       // 2.b copy from C to ic2 in original order
@@ -250,36 +306,38 @@ void fused_experts_int4_w4a8_kernel_impl(
   });
 }
 
-#define INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(TYPE)           \
-  template void fused_experts_int4_w4a8_kernel_impl<TYPE>( \
-      TYPE* __restrict__ output,                           \
-      TYPE* __restrict__ ic0,                              \
-      TYPE* __restrict__ ic1,                              \
-      TYPE* __restrict__ ic2,                              \
-      uint8_t* __restrict__ A_tmp,                         \
-      uint8_t* __restrict__ Aq_tmp,                        \
-      float* __restrict__ As_tmp,                          \
-      float* __restrict__ C_tmp,                           \
-      int8_t* __restrict__ dqB_tmp,                        \
-      const TYPE* __restrict__ input,                      \
-      const uint8_t* __restrict__ packed_w1,               \
-      const uint8_t* __restrict__ packed_w2,               \
-      const int8_t* __restrict__ w1z,                      \
-      const int8_t* __restrict__ w2z,                      \
-      const float* __restrict__ w1s,                       \
-      const float* __restrict__ w2s,                       \
-      int group_size,                                      \
-      const float* __restrict__ topk_weights,              \
-      const int32_t* __restrict__ sorted_ids,              \
-      const int32_t* __restrict__ expert_ids,              \
-      const int32_t* __restrict__ offsets,                 \
-      int64_t M,                                           \
-      int64_t N,                                           \
-      int64_t K,                                           \
-      int64_t E,                                           \
-      int64_t topk,                                        \
-      int64_t num_tokens_post_pad,                         \
+#define INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(TYPE, TILE_M)           \
+  template void fused_experts_int4_w4a8_kernel_impl<TYPE, TILE_M>( \
+      TYPE* __restrict__ output,                                   \
+      TYPE* __restrict__ ic0,                                      \
+      TYPE* __restrict__ ic1,                                      \
+      TYPE* __restrict__ ic2,                                      \
+      uint8_t* __restrict__ A_tmp,                                 \
+      uint8_t* __restrict__ Aq_tmp,                                \
+      float* __restrict__ As_tmp,                                  \
+      float* __restrict__ C_tmp,                                   \
+      int8_t* __restrict__ dqB_tmp,                                \
+      const TYPE* __restrict__ input,                              \
+      const uint8_t* __restrict__ packed_w1,                       \
+      const uint8_t* __restrict__ packed_w2,                       \
+      const int8_t* __restrict__ w1z,                              \
+      const int8_t* __restrict__ w2z,                              \
+      const float* __restrict__ w1s,                               \
+      const float* __restrict__ w2s,                               \
+      int group_size,                                              \
+      const float* __restrict__ topk_weights,                      \
+      const int32_t* __restrict__ sorted_ids,                      \
+      const int32_t* __restrict__ expert_ids,                      \
+      const int32_t* __restrict__ offsets,                         \
+      int64_t M,                                                   \
+      int64_t N,                                                   \
+      int64_t K,                                                   \
+      int64_t E,                                                   \
+      int64_t topk,                                                \
+      int64_t num_tokens_post_pad,                                 \
       CPUActMethod activation)
 
-INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::BFloat16);
-INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::Half);
+INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::BFloat16, 32);
+INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::BFloat16, 64);
+INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::Half, 32);
+INSTANTIATE_MOE_INT4_W4A8_TEMPLATE(at::Half, 64);

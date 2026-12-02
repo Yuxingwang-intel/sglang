@@ -845,6 +845,11 @@ at::Tensor fused_experts_cpu(
                                                            : w1.size(1) / 2;
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
+  constexpr int64_t INT4_LARGE_M_THRESHOLD = 256;
+  constexpr int64_t INT4_LARGE_BLOCK_M = 64;
+  // Arbitrary crossover; tune against expert occupancy on the target workload.
+  const int64_t int4_block_m =
+      moe_comp_method == CPUQuantMethod::INT4_W4A8 && M >= INT4_LARGE_M_THRESHOLD ? INT4_LARGE_BLOCK_M : BLOCK_M;
 
   // we use int32_t compensation for int8 w8a8
   int64_t packed_K = get_row_size(static_cast<CPUQuantMethod>(moe_comp_method), K);
@@ -870,8 +875,8 @@ at::Tensor fused_experts_cpu(
   //   5. offsets    : [max_num_blocks + 1]
   //
   int num_threads = at::get_num_threads();
-  int64_t max_num_tokens_padded = M * topk + E * (BLOCK_M - 1);
-  int64_t max_num_blocks = div_up(max_num_tokens_padded, BLOCK_M);
+  int64_t max_num_tokens_padded = M * topk + E * (int4_block_m - 1);
+  int64_t max_num_blocks = div_up(max_num_tokens_padded, int4_block_m);
   auto buffer = at::empty(
       {max_num_tokens_padded + max_num_blocks + (num_threads + 1) * E + (E + 1) + (max_num_blocks + 1)},
       topk_ids_.options());
@@ -885,9 +890,9 @@ at::Tensor fused_experts_cpu(
   // init sorted_ids with `numel` as the padding number
   // init expert_ids with `num_experts`
   int64_t numel = M * topk;
-  at::parallel_for(0, max_num_blocks, GRAIN_SIZE / BLOCK_M, [&](int64_t begin, int64_t end) {
-    int64_t m_start = begin * BLOCK_M;
-    int64_t m_size = std::min((end - begin) * BLOCK_M, max_num_tokens_padded - m_start);
+  at::parallel_for(0, max_num_blocks, GRAIN_SIZE / int4_block_m, [&](int64_t begin, int64_t end) {
+    int64_t m_start = begin * int4_block_m;
+    int64_t m_size = std::min((end - begin) * int4_block_m, max_num_tokens_padded - m_start);
     fill_stub(sorted_ids + m_start, (int32_t)numel, m_size);
     fill_stub(expert_ids + begin, (int32_t)E, end - begin);
   });
@@ -897,8 +902,14 @@ at::Tensor fused_experts_cpu(
   });
 
   // align experts index
-  int64_t num_tokens_post_pad = moe_align_block_size<BLOCK_M>(
-      sorted_ids, expert_ids, topk_ids_.data_ptr<int32_t>(), total_cnts, cumsums, offsets, E, numel, num_threads);
+  int64_t num_tokens_post_pad;
+  if (int4_block_m == INT4_LARGE_BLOCK_M) {
+    num_tokens_post_pad = moe_align_block_size<INT4_LARGE_BLOCK_M>(
+        sorted_ids, expert_ids, topk_ids_.data_ptr<int32_t>(), total_cnts, cumsums, offsets, E, numel, num_threads);
+  } else {
+    num_tokens_post_pad = moe_align_block_size<BLOCK_M>(
+        sorted_ids, expert_ids, topk_ids_.data_ptr<int32_t>(), total_cnts, cumsums, offsets, E, numel, num_threads);
+  }
 
   // unlike triton kernel, we fuse silu with gemm1 so only need 2 intermediate_caches:
   //   1. intermediate_cache1 : [M * topk, N]
@@ -922,9 +933,9 @@ at::Tensor fused_experts_cpu(
   //
   int64_t buffer_size_nbytes =
       M * topk * N * 2 + M * topk * K * 2 +
-      num_threads * BLOCK_M * K *
+      num_threads * int4_block_m * K *
           (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8 ? 1 : 2) +
-      num_threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
+      num_threads * 2 * int4_block_m * BLOCK_N * sizeof(float);
 
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
     buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
@@ -1064,8 +1075,9 @@ at::Tensor fused_experts_cpu(
           with_bias);
     } else if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
       uint8_t* __restrict__ A_tmp = (uint8_t*)((void*)(intermediate_cache2 + M * topk * K));
-      float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
-      scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
+      float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * int4_block_m * K));
+      scalar_t* __restrict__ intermediate_cache0 =
+          (scalar_t*)((void*)(C_tmp + num_threads * 2 * int4_block_m * BLOCK_N));
       uint8_t* __restrict__ Aq_tmp = (uint8_t*)((void*)(intermediate_cache0 + M * topk * 2 * N));
       float* __restrict__ As_tmp = (float*)((void*)(Aq_tmp + std::max(M * K, M * topk * N)));
       int8_t* __restrict__ dqB_tmp = (int8_t*)((void*)(As_tmp + M * topk));
@@ -1075,35 +1087,42 @@ at::Tensor fused_experts_cpu(
       int64_t num_groups = w1_scale.value().size(2);
       const int group_size = K / num_groups;
       // TODO: check scales and zeros
-      fused_experts_int4_w4a8_kernel_impl<scalar_t>(
-          out_hidden_states.data_ptr<scalar_t>(),
-          intermediate_cache0,
-          intermediate_cache1,
-          intermediate_cache2,
-          A_tmp,
-          Aq_tmp,
-          As_tmp,
-          C_tmp,
-          dqB_tmp,
-          hidden_states.data_ptr<scalar_t>(),
-          packed_w1.data_ptr<uint8_t>(),
-          packed_w2.data_ptr<uint8_t>(),
-          w1_zero.value().data_ptr<int8_t>(),
-          w2_zero.value().data_ptr<int8_t>(),
-          w1_scale.value().data_ptr<float>(),
-          w2_scale.value().data_ptr<float>(),
-          group_size,
-          topk_weights_.data_ptr<float>(),
-          sorted_ids,
-          expert_ids,
-          offsets,
-          M,
-          N,
-          K,
-          E,
-          topk,
-          num_tokens_post_pad,
-          act_func);
+      auto run_int4 = [&]<int64_t ROW_TILE>() {
+        fused_experts_int4_w4a8_kernel_impl<scalar_t, ROW_TILE>(
+            out_hidden_states.data_ptr<scalar_t>(),
+            intermediate_cache0,
+            intermediate_cache1,
+            intermediate_cache2,
+            A_tmp,
+            Aq_tmp,
+            As_tmp,
+            C_tmp,
+            dqB_tmp,
+            hidden_states.data_ptr<scalar_t>(),
+            packed_w1.data_ptr<uint8_t>(),
+            packed_w2.data_ptr<uint8_t>(),
+            w1_zero.value().data_ptr<int8_t>(),
+            w2_zero.value().data_ptr<int8_t>(),
+            w1_scale.value().data_ptr<float>(),
+            w2_scale.value().data_ptr<float>(),
+            group_size,
+            topk_weights_.data_ptr<float>(),
+            sorted_ids,
+            expert_ids,
+            offsets,
+            M,
+            N,
+            K,
+            E,
+            topk,
+            num_tokens_post_pad,
+            act_func);
+      };
+      if (int4_block_m == INT4_LARGE_BLOCK_M) {
+        run_int4.template operator()<INT4_LARGE_BLOCK_M>();
+      } else {
+        run_int4.template operator()<BLOCK_M>();
+      }
     } else {
       scalar_t* __restrict__ A_tmp = intermediate_cache2 + M * topk * K;
       float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
