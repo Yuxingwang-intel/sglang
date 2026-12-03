@@ -10,6 +10,23 @@ constexpr int64_t BLOCK_N = block_size_n();
 // Symmetrically quantized int8 activations are shifted by +128 into uint8 for u8s8 VNNI/AMX.
 constexpr int32_t kActZp = 128;
 
+inline int64_t linear_block_m(int64_t M) {
+  if (M <= 48) {
+    return std::max<int64_t>(M, 1);
+  }
+  if (M < 64) {
+    return 32;
+  }
+  if (M < 96) {
+    return 64;
+  }
+  return 128;
+}
+
+inline int64_t linear_dequant_cache_size(bool cache_dqB, int64_t K, int64_t block_k) {
+  return cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K)) * BLOCK_N * K : block_k * BLOCK_N;
+}
+
 #if defined(CPU_CAPABILITY_AVX512)
 struct m256i_pair {
   __m256i low;
@@ -229,11 +246,12 @@ void _da8w4_linear_impl(
     int64_t M,
     int64_t N,
     int64_t K,
-    int64_t num_groups) {
+    int64_t num_groups,
+    int64_t block_m) {
   // weight + compensation shape = [Nc, Kc, BLOCK_N * _block_k / 2 + BLOCK_N * sizeof(int32_t)]
   // scales/qzeros shape = [Nc, G, BLOCK_N]
   const bool use_brgemm = can_use_brgemm<int8_t>(M);
-  const int64_t MB = div_up(M, BLOCK_M);
+  const int64_t MB = div_up(M, block_m);
   const int64_t NB = N / BLOCK_N;
   const int64_t group_size = div_up(K, num_groups);
   const int64_t _block_k = get_4bit_block_k_size(group_size);
@@ -241,17 +259,16 @@ void _da8w4_linear_impl(
   const int64_t block_per_group = group_size / _block_k;
   const int64_t block_stride = BLOCK_N * (_block_k / 2 + sizeof(int32_t));
   const bool cache_dqB = use_brgemm && (MB > 1);
-  const int64_t cache_blocks_nb = get_cache_blocks<int8_t>(BLOCK_N * K);
-  const int64_t dqB_size_per_thread = cache_dqB ? cache_blocks_nb * BLOCK_N * K : _block_k * BLOCK_N;
+  const int64_t dqB_size_per_thread = linear_dequant_cache_size(cache_dqB, K, _block_k);
 
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     int tid = get_thread_num();
-    float* C_tmp = output_temp + tid * BLOCK_M * BLOCK_N;
+    float* C_tmp = output_temp + tid * block_m * BLOCK_N;
     int8_t* dqB_thread = dequant_weight_temp + tid * dqB_size_per_thread;
 
     loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_start = mb * BLOCK_M;
-      int64_t m_size = std::min(M - m_start, BLOCK_M);
+      int64_t m_start = mb * block_m;
+      int64_t m_size = std::min(M - m_start, block_m);
       copy_bias<BLOCK_N>(bias ? bias + nb * BLOCK_N : nullptr, C_tmp, m_size);
       const bool do_dequant = !cache_dqB || (mb == mb0);
       int8_t* dqB_nb = cache_dqB ? (dqB_thread + nb_offset * BLOCK_N * K) : dqB_thread;
@@ -505,15 +522,15 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
   const bool use_brgemm = can_use_brgemm<int8_t>(M_a);
-  const int64_t MB = div_up(M_a, BLOCK_M);
+  const int64_t block_m = linear_block_m(M_a);
+  const int64_t MB = div_up(M_a, block_m);
   const bool cache_dqB = use_brgemm && (MB > 1);
-  const int64_t dqB_size_per_thread =
-      cache_dqB ? int64_t(get_cache_blocks<int8_t>(BLOCK_N * K_a)) * BLOCK_N * K_a : _block_k * BLOCK_N;
-  int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
+  const int64_t dqB_size_per_thread = linear_dequant_cache_size(cache_dqB, K_a, _block_k);
+  int64_t temp_buffer_size = /* output temp */ num_threads * block_m * BLOCK_N * sizeof(float) +
                              /* weight dequant temp */ num_threads * dqB_size_per_thread;
   auto c_temp_buffer = at::empty({temp_buffer_size}, input.options().dtype(at::kChar));
   float* c_temp_ptr = reinterpret_cast<float*>(c_temp_buffer.data_ptr<int8_t>());
-  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * BLOCK_M * BLOCK_N);
+  int8_t* dqB_temp_ptr = reinterpret_cast<int8_t*>(c_temp_ptr + num_threads * block_m * BLOCK_N);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
@@ -536,7 +553,8 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
         M_a,
         N,
         K_a,
-        num_groups);
+        num_groups,
+        block_m);
   });
 
   return output;
@@ -569,6 +587,116 @@ void tinygemm_kernel(
     }
   }
 }
+
+template <typename scalar_t, int64_t MAX_M>
+void tinygemm_multi_group_kernel(
+    scalar_t* C,
+    float* C_temp,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int8_t* dqB_tmp,
+    int64_t M,
+    int64_t K,
+    int64_t lda,
+    int64_t ldc_f,
+    int64_t ldc_s,
+    int64_t num_k_blocks,
+    int64_t block_per_group,
+    bool store_out,
+    bool do_dequant) {
+#if defined(CPU_CAPABILITY_AVX512)
+  constexpr int64_t kBlockChunkSize = 4;
+  constexpr int64_t kBlockN = block_size_n();
+  alignas(64) int32_t group_acc[kBlockChunkSize][MAX_M * kBlockN];
+  const float* scale_ptrs[kBlockChunkSize];
+  const int32_t* compensation_ptrs[kBlockChunkSize];
+  const int64_t block_stride = kBlockN * (K / 2 + sizeof(int32_t));
+  const __m512i va_zp = _mm512_set1_epi32(kActZp);
+
+  for (int64_t block_start = 0; block_start < num_k_blocks; block_start += kBlockChunkSize) {
+    const int64_t block_count = std::min(kBlockChunkSize, num_k_blocks - block_start);
+    for (int64_t block = 0; block < block_count; ++block) {
+      const int64_t block_index = block_start + block;
+      const int64_t group_index = block_index / block_per_group;
+      const uint8_t* block_weight = B + block_index * block_stride;
+      const int8_t* block_qzeros = qzeros_b + group_index * kBlockN;
+      int8_t* block_dqB = dqB_tmp + block_index * K * kBlockN;
+      compensation_ptrs[block] = reinterpret_cast<const int32_t*>(block_weight + K * kBlockN / 2);
+      scale_ptrs[block] = scales_b + group_index * kBlockN;
+      if (do_dequant) {
+        _dequant_weight_zp_only<kBlockN, kBlockN / 2>(block_weight, block_dqB, block_qzeros, K);
+      }
+      at::native::cpublas::brgemm(
+          M,
+          kBlockN,
+          K,
+          lda,
+          kBlockN /*ldb*/,
+          kBlockN /*ldc*/,
+          false /* add_C */,
+          const_cast<uint8_t*>(A + block_index * K),
+          block_dqB,
+          group_acc[block],
+          true /* is_vnni */);
+    }
+
+    for (int64_t n = 0; n < kBlockN; n += 16) {
+      __m512i corrections[kBlockChunkSize];
+      __m512 weight_scales[kBlockChunkSize];
+      for (int64_t block = 0; block < block_count; ++block) {
+        corrections[block] = _mm512_mullo_epi32(_mm512_loadu_si512(compensation_ptrs[block] + n), va_zp);
+        weight_scales[block] = _mm512_loadu_ps(scale_ptrs[block] + n);
+      }
+      for (int64_t m = 0; m < M; ++m) {
+        const __m512 va_scale = _mm512_set1_ps(scales_a[m]);
+        __m512 accumulator = _mm512_loadu_ps(C_temp + m * ldc_f + n);
+        for (int64_t block = 0; block < block_count; ++block) {
+          __m512i value = _mm512_loadu_si512(group_acc[block] + m * kBlockN + n);
+          value = _mm512_sub_epi32(value, corrections[block]);
+          __m512 value_f = _mm512_mul_ps(_mm512_cvtepi32_ps(value), va_scale);
+          value_f = _mm512_mul_ps(value_f, weight_scales[block]);
+          accumulator = _mm512_add_ps(accumulator, value_f);
+        }
+        _mm512_storeu_ps(C_temp + m * ldc_f + n, accumulator);
+      }
+    }
+  }
+
+  if (store_out) {
+    for (int64_t m = 0; m < M; ++m) {
+      copy_stub<scalar_t>(C + m * ldc_s, C_temp + m * ldc_f, kBlockN);
+    }
+  }
+#else
+  TORCH_CHECK(false, "tinygemm_multi_group_kernel: AVX-512 is required");
+#endif
+}
+
+#define INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(TYPE, MAX_M) \
+  template void tinygemm_multi_group_kernel<TYPE, MAX_M>(      \
+      TYPE * C,                                                \
+      float* C_temp,                                           \
+      const uint8_t* A,                                        \
+      const float* scales_a,                                   \
+      const uint8_t* B,                                        \
+      const float* scales_b,                                   \
+      const int8_t* qzeros_b,                                  \
+      int8_t* dqB_tmp,                                         \
+      int64_t M,                                               \
+      int64_t K,                                               \
+      int64_t lda,                                             \
+      int64_t ldc_f,                                           \
+      int64_t ldc_s,                                           \
+      int64_t num_k_blocks,                                    \
+      int64_t block_per_group,                                 \
+      bool store_out,                                          \
+      bool do_dequant)
+
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::BFloat16, block_size_m());
+INSTANTIATE_TINYGEMM_MULTI_GROUP_TEMPLATE(at::Half, block_size_m());
 
 #define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE) \
   template void tinygemm_kernel<TYPE>(      \

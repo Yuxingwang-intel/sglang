@@ -2,6 +2,77 @@
 #include "gemm.h"
 #include "moe.h"
 
+namespace {
+
+template <typename scalar_t>
+inline void int4_moe_gemm_tile(
+    scalar_t* output,
+    float* accumulator,
+    const uint8_t* input,
+    const float* input_scales,
+    const uint8_t* weight,
+    const float* weight_scales,
+    const int8_t* weight_zeros,
+    int8_t* dequant_weight,
+    int64_t m_size,
+    int64_t block_k,
+    int64_t input_stride,
+    int64_t output_stride,
+    int64_t k_blocks,
+    int64_t blocks_per_group,
+    bool store_output,
+    bool use_brgemm,
+    bool do_dequant) {
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  if (use_brgemm) {
+    tinygemm_multi_group_kernel<scalar_t, BLOCK_M>(
+        output,
+        accumulator,
+        input,
+        input_scales,
+        weight,
+        weight_scales,
+        weight_zeros,
+        dequant_weight,
+        m_size,
+        block_k,
+        input_stride,
+        BLOCK_N,
+        output_stride,
+        k_blocks,
+        blocks_per_group,
+        store_output,
+        do_dequant);
+    return;
+  }
+  const int64_t block_stride = BLOCK_N * (block_k / 2 + sizeof(int32_t));
+  for (int64_t kci = 0; kci < k_blocks; ++kci) {
+    const uint8_t* block_weight = weight + kci * block_stride;
+    const int32_t* compensation = reinterpret_cast<const int32_t*>(block_weight + block_k * BLOCK_N / 2);
+    tinygemm_kernel<scalar_t>(
+        output,
+        accumulator,
+        input + kci * block_k,
+        input_scales,
+        block_weight,
+        weight_scales + kci / blocks_per_group * BLOCK_N,
+        weight_zeros + kci / blocks_per_group * BLOCK_N,
+        compensation,
+        dequant_weight + kci * block_k * BLOCK_N,
+        m_size,
+        block_k,
+        input_stride,
+        BLOCK_N,
+        output_stride,
+        store_output && kci == k_blocks - 1,
+        use_brgemm,
+        do_dequant);
+  }
+}
+
+}  // namespace
+
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
@@ -95,53 +166,42 @@ void fused_experts_int4_w4a8_kernel_impl(
       const int64_t offset = offsets[mb];
       fill_stub(C0, 0.f, m_size * BLOCK_N);
       fill_stub(C1, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
-            ic0 + offset * 2 * N + nb * BLOCK_N,
-            C0,
-            A + kci * _block_k,
-            As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            K,
-            BLOCK_N,
-            2 * N,
-            kci == Kc - 1,
-            use_brgemm,
-            do_dequant);
-      }
-
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
-            ic0 + offset * 2 * N + nb1 * BLOCK_N,
-            C1,
-            A + kci * _block_k,
-            As,
-            B + (nb1 * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) /*B*/,
-            Bs + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb1 * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*qzeros_b*/,
-            compensation_ptr,
-            dqB_tmp2 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            K,
-            BLOCK_N,
-            2 * N,
-            kci == Kc - 1,
-            use_brgemm,
-            do_dequant);
-      }
+      int4_moe_gemm_tile(
+          ic0 + offset * 2 * N + nb * BLOCK_N,
+          C0,
+          A,
+          As,
+          B + nb * Kc * block_stride,
+          Bs + nb * BLOCK_N * num_groups,
+          Bz + nb * BLOCK_N * num_groups,
+          dqB_tmp1,
+          m_size,
+          _block_k,
+          K,
+          2 * N,
+          Kc,
+          block_per_group,
+          true,
+          use_brgemm,
+          do_dequant);
+      int4_moe_gemm_tile(
+          ic0 + offset * 2 * N + nb1 * BLOCK_N,
+          C1,
+          A,
+          As,
+          B + nb1 * Kc * block_stride,
+          Bs + nb1 * BLOCK_N * num_groups,
+          Bz + nb1 * BLOCK_N * num_groups,
+          dqB_tmp2,
+          m_size,
+          _block_k,
+          K,
+          2 * N,
+          Kc,
+          block_per_group,
+          true,
+          use_brgemm,
+          do_dequant);
     });
 
     if (is_brgemm_used) {
@@ -203,29 +263,24 @@ void fused_experts_int4_w4a8_kernel_impl(
       const uint8_t* __restrict__ A = Aq_tmp + offsets[mb] * IC;
       const float* __restrict__ As = As_tmp + offsets[mb];
       fill_stub(C2, 0.f, m_size * BLOCK_N);
-      for (int kci = 0; kci < Kc; ++kci) {
-        int32_t* compensation_ptr =
-            (int32_t*)(void*)(B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))) +
-                              _block_k * BLOCK_N / 2) /*Bcomp*/;
-        tinygemm_kernel<scalar_t>(
-            nullptr, /*store_out is false*/
-            C2,
-            A + kci * _block_k,
-            As,
-            B + (nb * Kc + kci) * (BLOCK_N * (_block_k / 2 + sizeof(int32_t))),
-            Bs + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*scales_b*/,
-            Bz + nb * BLOCK_N * num_groups + kci / block_per_group * BLOCK_N /*zeros_b*/,
-            compensation_ptr,
-            dqB_tmp1 + kci * _block_k * BLOCK_N,
-            m_size,
-            _block_k,
-            IC,
-            BLOCK_N,
-            BLOCK_N,
-            false,
-            use_brgemm,
-            do_dequant);
-      }
+      int4_moe_gemm_tile<scalar_t>(
+          nullptr,
+          C2,
+          A,
+          As,
+          B + nb * Kc * block_stride,
+          Bs + nb * BLOCK_N * num_groups,
+          Bz + nb * BLOCK_N * num_groups,
+          dqB_tmp1,
+          m_size,
+          _block_k,
+          IC,
+          BLOCK_N,
+          Kc,
+          block_per_group,
+          false,
+          use_brgemm,
+          do_dequant);
 
       // 2.b copy from C to ic2 in original order
       //   and also mul topk_weights in float32

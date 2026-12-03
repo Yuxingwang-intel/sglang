@@ -342,6 +342,36 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref_res.dtype]
         torch.testing.assert_close(ref_res, target_res, atol=atol, rtol=rtol)
 
+    def test_int4_awq_dynamic_m_tiles(self):
+        K, N = 256, 64
+        for group_size in (32, 128):
+            weight = torch.randint(-128, 128, (K, N // 8), dtype=torch.int32)
+            zeros = torch.randint(0, 10, (K // group_size, N // 8), dtype=torch.int32)
+            scales = (torch.rand(K // group_size, N) / 10).to(torch.bfloat16)
+            packed, packed_zero, packed_scale = (
+                torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+                    weight, zeros, scales, 0, is_symmetric=False
+                )
+            )
+
+            bias = torch.rand(N, dtype=torch.float32)
+            for M in (4, 5, 48, 49, 64, 96, 128, 129):
+                with self.subTest(group_size=group_size, M=M):
+                    x = torch.rand(M, K, dtype=torch.bfloat16)
+                    actual = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                        x, packed, packed_zero, packed_scale, bias
+                    )
+                    expected = torch.cat(
+                        [
+                            torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                                tile, packed, packed_zero, packed_scale, bias
+                            )
+                            for tile in x.split(32)
+                        ]
+                    )
+
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_int4_awq_ignores_is_symmetric(self):
         """AWQ always reads qzeros as stored, so is_symmetric must not change the packing."""
         torch.manual_seed(127)

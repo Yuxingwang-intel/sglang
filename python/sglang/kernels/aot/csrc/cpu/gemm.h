@@ -464,3 +464,23 @@ void tinygemm_kernel(
     bool store_out,
     bool use_brgemm,
     bool do_dequant = true);
+
+template <typename scalar_t, int64_t MAX_M>
+void tinygemm_multi_group_kernel(
+    scalar_t* C,
+    float* C_temp,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int8_t* dqB_tmp,
+    int64_t M,
+    int64_t K,
+    int64_t lda,
+    int64_t ldc_f,
+    int64_t ldc_s,
+    int64_t num_k_blocks,
+    int64_t block_per_group,
+    bool store_out,
+    bool do_dequant);
