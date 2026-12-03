@@ -22,10 +22,11 @@ inline void int4_moe_gemm_tile(
     int64_t blocks_per_group,
     bool store_output,
     bool use_brgemm,
+    bool use_multi_group_fusion,
     bool do_dequant) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
-  if (use_brgemm) {
+  if (use_multi_group_fusion) {
     tinygemm_multi_group_kernel<scalar_t, BLOCK_M>(
         output,
         accumulator,
@@ -149,6 +150,7 @@ void fused_experts_int4_w4a8_kernel_impl(
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+      const bool use_multi_group_fusion = use_brgemm && m_size == BLOCK_M;
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const bool do_dequant = mb == mb0 || expert_id != expert_ids[mb - 1];
       int8_t* dqB_tmp1 = thread_weight_cache + nb_offset * 2 * K * BLOCK_N;
@@ -183,6 +185,7 @@ void fused_experts_int4_w4a8_kernel_impl(
           block_per_group,
           true,
           use_brgemm,
+          use_multi_group_fusion,
           do_dequant);
       int4_moe_gemm_tile(
           ic0 + offset * 2 * N + nb1 * BLOCK_N,
@@ -201,6 +204,7 @@ void fused_experts_int4_w4a8_kernel_impl(
           block_per_group,
           true,
           use_brgemm,
+          use_multi_group_fusion,
           do_dequant);
     });
 
@@ -245,6 +249,7 @@ void fused_experts_int4_w4a8_kernel_impl(
       int64_t m_size = offsets[mb + 1] - offsets[mb];
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
+      const bool use_multi_group_fusion = use_brgemm && m_size == BLOCK_M;
       is_brgemm_used = is_brgemm_used || use_brgemm;
       const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
 
@@ -280,6 +285,7 @@ void fused_experts_int4_w4a8_kernel_impl(
           block_per_group,
           false,
           use_brgemm,
+          use_multi_group_fusion,
           do_dequant);
 
       // 2.b copy from C to ic2 in original order
