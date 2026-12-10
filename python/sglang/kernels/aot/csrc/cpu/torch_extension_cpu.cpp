@@ -544,6 +544,7 @@ int64_t shm_group_initialize(const std::string& group_name, int64_t group_size, 
 
 // shared memory all_reduce
 void shm_allreduce(at::Tensor& data, int64_t op, int64_t handle = -1);
+void shm_allreduce_2(at::Tensor& data1, at::Tensor& data2, int64_t op, int64_t handle = -1);
 
 // shared memory all_gather
 at::Tensor shm_allgather(at::Tensor& data, int64_t dim, int64_t handle = -1);
@@ -1055,6 +1056,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // all_reduce
   m.def("shm_allreduce(Tensor(a!) data, int reduce_op, int handle=-1) -> ()");
   m.impl("shm_allreduce", torch::kCPU, &shm_allreduce);
+  m.def("shm_allreduce_2(Tensor(a!) data1, Tensor(b!) data2, int reduce_op, int handle=-1) -> ()");
+  m.impl("shm_allreduce_2", torch::kCPU, &shm_allreduce_2);
 
   // all_gather
   m.def("shm_allgather(Tensor data, int dim, int handle=-1) -> Tensor");

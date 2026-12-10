@@ -50,9 +50,20 @@ void shm_allreduce(torch::Tensor& data, int64_t op, int64_t handle) {
   TORCH_CHECK(op == c10d::ReduceOp::SUM, "Only torch.distributed.ReduceOp.SUM is supported");
 
   auto numel = data.numel();
-  int data_size = numel * data.element_size();
+  if (numel == 0) {
+    return;
+  }
+  size_t data_size = static_cast<size_t>(numel) * data.element_size();
 
   all_reduce_outer_loop(data, numel, data_size, handle);
+}
+
+void shm_allreduce_2(torch::Tensor& data1, torch::Tensor& data2, int64_t op, int64_t handle) {
+  TORCH_CHECK(op == c10d::ReduceOp::SUM, "Only torch.distributed.ReduceOp.SUM is supported");
+  TORCH_CHECK(data1.scalar_type() == data2.scalar_type(), "shm_allreduce_2 expects matching dtypes");
+  TORCH_CHECK(data1.is_contiguous() && data2.is_contiguous(), "shm_allreduce_2 expects contiguous tensors");
+
+  all_reduce_2_outer_loop(data1, data2, handle);
 }
 
 torch::Tensor shm_allgather(torch::Tensor& data, int64_t dim, int64_t handle) {

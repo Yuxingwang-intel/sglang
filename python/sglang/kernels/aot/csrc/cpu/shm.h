@@ -20,7 +20,9 @@ int64_t shm_group_initialize(const std::string& group_name, int64_t group_size, 
 
 int64_t shm_get_group_size(int64_t handle);
 
-void all_reduce_outer_loop(torch::Tensor& data, size_t numel, int data_size, int64_t handle);
+void all_reduce_outer_loop(torch::Tensor& data, size_t numel, size_t data_size, int64_t handle);
+
+void all_reduce_2_outer_loop(torch::Tensor& data1, torch::Tensor& data2, int64_t handle);
 
 template <int STATE_GROUP>
 torch::Tensor&

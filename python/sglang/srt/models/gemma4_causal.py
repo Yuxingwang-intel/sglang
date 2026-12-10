@@ -790,19 +790,42 @@ class Gemma4DecoderLayer(nn.Module):
             # (which is now updated to post_attn_out + old_residual)
             moe_input = residual
 
-            # Dense MLP branch
-            hidden_states_1 = self.ffn_boundary.sum_part(
-                self.mlp(hidden_states), forward_batch, SumGroup.TP
+            # Dense MLP branch + MoE branch: on CPU with pure TP (no EP), run
+            # both branches back-to-back and coalesce their TP all-reduces into
+            # a single shm_allreduce_2 call (zero extra copy, zero extra threads).
+            parallel = get_parallel() if _is_cpu else None
+            can_coalesce_ffn_ar = (
+                parallel is not None
+                and parallel.tp_size > 1
+                and parallel.moe_ep_size == 1
+                and parallel.moe_tp_size == parallel.tp_size
             )
-
-            # MoE branch: router sees residual (= post_attn_out + old_residual)
-            router_logits = self.router(moe_input)
-            hidden_states_2 = self.pre_feedforward_layernorm_2(moe_input)
-            hidden_states_2 = self.ffn_boundary.sum_part(
-                self.moe(hidden_states_2, router_logits),
-                forward_batch,
-                SumGroup.MOE_OUTPUT,
-            )
+            if can_coalesce_ffn_ar:
+                mlp_out = self.mlp(hidden_states)
+                router_logits = self.router(moe_input)
+                hidden_states_2 = self.pre_feedforward_layernorm_2(moe_input)
+                moe_out = self.moe(hidden_states_2, router_logits)
+                if parallel.tp_group.try_shm_all_reduce_2(mlp_out, moe_out):
+                    hidden_states_1 = mlp_out
+                    hidden_states_2 = moe_out
+                else:
+                    hidden_states_1 = self.ffn_boundary.sum_part(
+                        mlp_out, forward_batch, SumGroup.TP
+                    )
+                    hidden_states_2 = self.ffn_boundary.sum_part(
+                        moe_out, forward_batch, SumGroup.MOE_OUTPUT
+                    )
+            else:
+                hidden_states_1 = self.ffn_boundary.sum_part(
+                    self.mlp(hidden_states), forward_batch, SumGroup.TP
+                )
+                router_logits = self.router(moe_input)
+                hidden_states_2 = self.pre_feedforward_layernorm_2(moe_input)
+                hidden_states_2 = self.ffn_boundary.sum_part(
+                    self.moe(hidden_states_2, router_logits),
+                    forward_batch,
+                    SumGroup.MOE_OUTPUT,
+                )
 
             # Fused: (rmsnorm(rmsnorm(h1,w1) + rmsnorm(h2,w2), w3) + residual) * scalar
             if (

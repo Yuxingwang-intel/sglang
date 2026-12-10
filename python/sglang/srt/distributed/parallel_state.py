@@ -781,6 +781,28 @@ class GroupCoordinator:
             with maybe_pynccl_context, maybe_pymscclpp_context:
                 yield graph_capture_context
 
+    def try_shm_all_reduce_2(
+        self, input_1: torch.Tensor, input_2: torch.Tensor
+    ) -> bool:
+        """Coalesced in-place CPU SHM all-reduce for two contiguous tensors.
+
+        Returns True if both tensors were reduced in-place; False if the caller
+        should fall back to separate ``all_reduce`` calls.
+        """
+        if (
+            self.world_size <= 1
+            or not input_1.is_cpu
+            or not input_2.is_cpu
+            or input_1.dtype != input_2.dtype
+            or not input_1.is_contiguous()
+            or not input_2.is_contiguous()
+            or not is_shm_available(input_1.dtype, self.world_size, self.local_size)
+            or not hasattr(torch.ops.sgl_kernel, "shm_allreduce_2")
+        ):
+            return False
+        torch.ops.sgl_kernel.shm_allreduce_2(input_1, input_2, REDUCE_OP_SUM)
+        return True
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing all-reduce function before we actually call the

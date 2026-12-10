@@ -570,6 +570,7 @@ def register_fake_ops(tp_size: int):
 
     none_return_ops = [
         "shm_allreduce",
+        "shm_allreduce_2",
         "shm_allgather_into_tensor",
         "shm_reduce_scatter_tensor",
         "bmm_cpu",

@@ -85,8 +85,11 @@ void shared_create(SharedData* data, const char* name, void* bytes, size_t nbyte
 // SHM based allreduce helper functions
 // buffer that holds shm name
 #define NAME_BUF_SIZE 1000
-#define MAX_BUF_SIZE 1048576 * 32
-#define NAIVE_ALLREDUCE_THRESHOLD 1048576
+#define MAX_BUF_SIZE (1048576ULL * 32)
+// 64 MiB fits an 8192-token prefill chunk (e.g. 46.1 MiB for Gemma 4) in one
+// pass instead of splitting into 2 chunks.
+#define DISTRIBUTED_MAX_BUF_SIZE (1048576ULL * 64)
+#define NAIVE_ALLREDUCE_THRESHOLD (1048576ULL)
 #define SHM_BUFFER_NAME "deepspeed_allreduce_buffer"
 constexpr int kNumCollectiveStates = STATE_GROUP_ALL_TO_ALL + 1;
 // idx=0 -- state for symmetric_naive_all_reduce
@@ -98,12 +101,9 @@ constexpr int kNumCollectiveStates = STATE_GROUP_ALL_TO_ALL + 1;
 struct allreduce_workspace {
   enum coll_state states[kNumCollectiveStates];
   // double buffer to avoid syncing between rounds
-  // offset=0 -- 2*NAIVE_ALLREDUCE_THRESHOLD : buffer for
-  // symmetric_naive_all_reduce after that : buffer for
-  // distributed_naive_all_reduce
   char buffer
       [2 * NAIVE_ALLREDUCE_THRESHOLD +  // symmetric allreduce
-       2 * MAX_BUF_SIZE +               // distributed naive reduce
+       2 * DISTRIBUTED_MAX_BUF_SIZE +   // distributed allreduce
        2 * MAX_BUF_SIZE +               // allgather
        2 * MAX_BUF_SIZE +               // allgather_into_tensor
        2 * MAX_BUF_SIZE +               // reduce_scatter
@@ -113,16 +113,19 @@ struct allreduce_workspace {
   int mapped;
 };
 
-#define BUFFER0_OFFSET(current_buffer) current_buffer* NAIVE_ALLREDUCE_THRESHOLD
-#define BUFFER1_OFFSET(current_buffer) 2 * NAIVE_ALLREDUCE_THRESHOLD + current_buffer* MAX_BUF_SIZE
+#define BUFFER0_OFFSET(current_buffer) ((current_buffer) * NAIVE_ALLREDUCE_THRESHOLD)
+#define BUFFER1_OFFSET(current_buffer) (2 * NAIVE_ALLREDUCE_THRESHOLD + (current_buffer) * DISTRIBUTED_MAX_BUF_SIZE)
 #define BUFFER2_OFFSET(current_buffer) \
-  (2 * NAIVE_ALLREDUCE_THRESHOLD + 2 * MAX_BUF_SIZE + current_buffer * MAX_BUF_SIZE)  // allgather
-#define BUFFER3_OFFSET(current_buffer) \
-  (2 * NAIVE_ALLREDUCE_THRESHOLD + 4 * MAX_BUF_SIZE + current_buffer * MAX_BUF_SIZE)  // allgather_into_tensor
-#define BUFFER4_OFFSET(current_buffer) \
-  (2 * NAIVE_ALLREDUCE_THRESHOLD + 6 * MAX_BUF_SIZE + current_buffer * MAX_BUF_SIZE)  // reduce_scatter
-#define BUFFER5_OFFSET(current_buffer) \
-  (2 * NAIVE_ALLREDUCE_THRESHOLD + 8 * MAX_BUF_SIZE + current_buffer * MAX_BUF_SIZE)  // all_to_all
+  (2 * NAIVE_ALLREDUCE_THRESHOLD + 2 * DISTRIBUTED_MAX_BUF_SIZE + (current_buffer) * MAX_BUF_SIZE)  // allgather
+#define BUFFER3_OFFSET(current_buffer)                                                    \
+  (2 * NAIVE_ALLREDUCE_THRESHOLD + 2 * DISTRIBUTED_MAX_BUF_SIZE + 2 * MAX_BUF_SIZE +     \
+   (current_buffer) * MAX_BUF_SIZE)  // allgather_into_tensor
+#define BUFFER4_OFFSET(current_buffer)                                                    \
+  (2 * NAIVE_ALLREDUCE_THRESHOLD + 2 * DISTRIBUTED_MAX_BUF_SIZE + 4 * MAX_BUF_SIZE +     \
+   (current_buffer) * MAX_BUF_SIZE)  // reduce_scatter
+#define BUFFER5_OFFSET(current_buffer)                                                    \
+  (2 * NAIVE_ALLREDUCE_THRESHOLD + 2 * DISTRIBUTED_MAX_BUF_SIZE + 6 * MAX_BUF_SIZE +     \
+   (current_buffer) * MAX_BUF_SIZE)  // all_to_all
 
 struct shm_context {
   int group_size;
@@ -350,11 +353,22 @@ size_t slice_el_start(size_t chunk_el, int slice_idx, int group_size) {
   return slice_size * slice_idx;
 }
 
+// 1-barrier, 2-pass allreduce: copy local tensor to SHM, wait for peers, then
+// reduce directly into data_ptr (reading local data_ptr instead of local SHM).
+// Used for small messages (< NAIVE_ALLREDUCE_THRESHOLD) and for group_size <= 2
+// where 2-barrier reduce-scatter+allgather does not reduce remote read volume.
 void symmetric_naive_all_reduce(
-    struct shm_context* ctx, char* data_ptr, c10::ScalarType scalar_type, size_t chunk_size, size_t chunk_el) {
-  const int state_group = STATE_GROUP_SYMMETRIC_ALLREDUCE;
-  int& current_buffer = ctx->symmetric_current_buffer;
-  int& state_idx = ctx->symmetric_state_idx;
+    struct shm_context* ctx,
+    char* data_ptr,
+    c10::ScalarType scalar_type,
+    size_t chunk_size,
+    size_t chunk_el,
+    bool use_distributed_buf = false) {
+  const int state_group =
+      use_distributed_buf ? STATE_GROUP_DISTRIBUTED_ALLREDUCE : STATE_GROUP_SYMMETRIC_ALLREDUCE;
+  int& current_buffer = use_distributed_buf ? ctx->distributed_current_buffer : ctx->symmetric_current_buffer;
+  int& state_idx = use_distributed_buf ? ctx->distributed_state_idx : ctx->symmetric_state_idx;
+  char*** buf_table = use_distributed_buf ? ctx->distributed_buffer : ctx->symmetric_buffer;
 
   // init states to case 0 to get rid of "maybe-uninitialized" warning.
   enum coll_state copy_current = coll_allreduce_naive__copy_in_done;
@@ -378,7 +392,7 @@ void symmetric_naive_all_reduce(
   }
   state_idx = (state_idx + 1) % 3;
 
-  parallel_memcpy(ctx->symmetric_buffer[current_buffer][ctx->group_rank], data_ptr, chunk_size);
+  parallel_memcpy(buf_table[current_buffer][ctx->group_rank], data_ptr, chunk_size);
   std::atomic_thread_fence(std::memory_order_release);
   ctx->workspace[ctx->group_rank]->states[state_group] = copy_current;
 
@@ -389,9 +403,22 @@ void symmetric_naive_all_reduce(
     }
   }
 
+  // Read local rank's warm data_ptr directly instead of local SHM copy.
+  constexpr int kInlineRanks = 16;
+  char* inline_bufs[kInlineRanks];
+  std::vector<char*> heap_bufs;
+  char** src_bufs = inline_bufs;
+  if (ctx->group_size > kInlineRanks) {
+    heap_bufs.resize(ctx->group_size);
+    src_bufs = heap_bufs.data();
+  }
+  for (int i = 0; i < ctx->group_size; i++) {
+    src_bufs[i] = (i == ctx->group_rank) ? data_ptr : buf_table[current_buffer][i];
+  }
+
   // each rank reduce the buffer independently so there is no need for
   // synchronization afterward
-  reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, ctx->symmetric_buffer[current_buffer], ctx->group_size);
+  reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, src_bufs, ctx->group_size);
 
   // switch buffer
   current_buffer = 1 - current_buffer;
@@ -468,16 +495,218 @@ void distributed_naive_reduce(
   current_buffer = 1 - current_buffer;
 }
 
-void all_reduce_outer_loop(torch::Tensor& data, size_t numel, int data_size, int64_t handle) {
+void all_reduce_chunk(
+    struct shm_context* ctx, char* data_ptr, c10::ScalarType scalar_type, size_t chunk_size, size_t chunk_el) {
+  if (chunk_size < NAIVE_ALLREDUCE_THRESHOLD) {
+    symmetric_naive_all_reduce(ctx, data_ptr, scalar_type, chunk_size, chunk_el, /*use_distributed_buf=*/false);
+  } else if (ctx->group_size <= 2) {
+    symmetric_naive_all_reduce(ctx, data_ptr, scalar_type, chunk_size, chunk_el, /*use_distributed_buf=*/true);
+  } else {
+    distributed_naive_reduce(ctx, data_ptr, scalar_type, chunk_size, chunk_el);
+  }
+}
+
+void all_reduce_outer_loop(torch::Tensor& data, size_t numel, size_t data_size, int64_t handle) {
   auto* ctx = get_shm_context(handle);
-  for (int offset = 0; offset < data_size; offset += MAX_BUF_SIZE) {
+  const size_t el_size = data_size / numel;
+  for (size_t offset = 0; offset < data_size; offset += DISTRIBUTED_MAX_BUF_SIZE) {
     auto data_ptr = ((char*)(data.data_ptr()) + offset);
-    size_t chunk_size = data_size - offset > MAX_BUF_SIZE ? MAX_BUF_SIZE : data_size - offset;
-    size_t chunk_el = chunk_size / (data_size / numel);
-    if (chunk_size < NAIVE_ALLREDUCE_THRESHOLD) {
-      symmetric_naive_all_reduce(ctx, data_ptr, data.scalar_type(), chunk_size, chunk_el);
+    size_t chunk_size =
+        data_size - offset > DISTRIBUTED_MAX_BUF_SIZE ? DISTRIBUTED_MAX_BUF_SIZE : data_size - offset;
+    size_t chunk_el = chunk_size / el_size;
+    all_reduce_chunk(ctx, data_ptr, data.scalar_type(), chunk_size, chunk_el);
+  }
+}
+
+// Coalesced 2-segment 1-barrier allreduce: packs [p1 (n1 bytes) | p2 (n2 bytes)]
+// into a single SHM slot so both tensors share one barrier without torch.cat.
+void symmetric_naive_all_reduce_2(
+    struct shm_context* ctx,
+    char* p1,
+    size_t n1,
+    size_t el1,
+    char* p2,
+    size_t n2,
+    size_t el2,
+    c10::ScalarType scalar_type,
+    bool use_distributed_buf) {
+  const int state_group =
+      use_distributed_buf ? STATE_GROUP_DISTRIBUTED_ALLREDUCE : STATE_GROUP_SYMMETRIC_ALLREDUCE;
+  int& current_buffer = use_distributed_buf ? ctx->distributed_current_buffer : ctx->symmetric_current_buffer;
+  int& state_idx = use_distributed_buf ? ctx->distributed_state_idx : ctx->symmetric_state_idx;
+  char*** buf_table = use_distributed_buf ? ctx->distributed_buffer : ctx->symmetric_buffer;
+
+  enum coll_state copy_current = coll_allreduce_naive__copy_in_done;
+  enum coll_state copy_next = coll_alt1_allreduce_naive__copy_in_done;
+  switch (state_idx) {
+    case 0:
+      copy_current = coll_allreduce_naive__copy_in_done;
+      copy_next = coll_alt1_allreduce_naive__copy_in_done;
+      break;
+    case 1:
+      copy_current = coll_alt1_allreduce_naive__copy_in_done;
+      copy_next = coll_alt2_allreduce_naive__copy_in_done;
+      break;
+    case 2:
+      copy_current = coll_alt2_allreduce_naive__copy_in_done;
+      copy_next = coll_allreduce_naive__copy_in_done;
+      break;
+    default:
+      assert(!"Should not get here.");
+  }
+  state_idx = (state_idx + 1) % 3;
+
+  char* local_shm = buf_table[current_buffer][ctx->group_rank];
+  parallel_memcpy(local_shm, p1, n1);
+  parallel_memcpy(local_shm + n1, p2, n2);
+  std::atomic_thread_fence(std::memory_order_release);
+  ctx->workspace[ctx->group_rank]->states[state_group] = copy_current;
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    if (i != ctx->group_rank) {
+      wait_buffer_state_until_2(ctx, i, copy_current, copy_next, state_group);
+    }
+  }
+
+  constexpr int kInlineRanks = 16;
+  char* inline_bufs[kInlineRanks];
+  std::vector<char*> heap_bufs;
+  char** src_bufs = inline_bufs;
+  if (ctx->group_size > kInlineRanks) {
+    heap_bufs.resize(ctx->group_size);
+    src_bufs = heap_bufs.data();
+  }
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    src_bufs[i] = (i == ctx->group_rank) ? p1 : buf_table[current_buffer][i];
+  }
+  reduce_all_buffers(0, el1, scalar_type, p1, src_bufs, ctx->group_size);
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    src_bufs[i] = (i == ctx->group_rank) ? p2 : (buf_table[current_buffer][i] + n1);
+  }
+  reduce_all_buffers(0, el2, scalar_type, p2, src_bufs, ctx->group_size);
+
+  current_buffer = 1 - current_buffer;
+}
+
+// Coalesced 2-segment 2-barrier distributed allreduce for group_size > 2.
+void distributed_naive_reduce_2(
+    struct shm_context* ctx,
+    char* p1,
+    size_t n1,
+    size_t el1,
+    char* p2,
+    size_t n2,
+    size_t el2,
+    c10::ScalarType scalar_type) {
+  const int state_group = STATE_GROUP_DISTRIBUTED_ALLREDUCE;
+  int& current_buffer = ctx->distributed_current_buffer;
+  int& state_idx = ctx->distributed_state_idx;
+
+  enum coll_state copy_current = coll_allreduce_naive__copy_in_done;
+  enum coll_state reduce_current = coll_allreduce_naive__reduce_done;
+  enum coll_state copy_next = coll_alt1_allreduce_naive__copy_in_done;
+  switch (state_idx) {
+    case 0:
+      copy_current = coll_allreduce_naive__copy_in_done;
+      reduce_current = coll_allreduce_naive__reduce_done;
+      copy_next = coll_alt1_allreduce_naive__copy_in_done;
+      break;
+    case 1:
+      copy_current = coll_alt1_allreduce_naive__copy_in_done;
+      reduce_current = coll_alt1_allreduce_naive__reduce_done;
+      copy_next = coll_allreduce_naive__copy_in_done;
+      break;
+    default:
+      assert(!"Should not get here.");
+  }
+  state_idx = (state_idx + 1) % 2;
+
+  const size_t chunk_el = el1 + el2;
+  const size_t el_size = (n1 + n2) / chunk_el;
+  char* local_shm = ctx->distributed_buffer[current_buffer][ctx->group_rank];
+  parallel_memcpy(local_shm, p1, n1);
+  parallel_memcpy(local_shm + n1, p2, n2);
+  std::atomic_thread_fence(std::memory_order_release);
+  ctx->workspace[ctx->group_rank]->states[state_group] = copy_current;
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    if (i != ctx->group_rank) {
+      wait_buffer_state_until_2(ctx, i, copy_current, reduce_current, state_group);
+    }
+  }
+
+  reduce_all_buffers(
+      slice_el_start(chunk_el, ctx->group_rank, ctx->group_size),
+      slice_size(chunk_el, ctx->group_rank, ctx->group_size),
+      scalar_type,
+      local_shm,
+      ctx->distributed_buffer[current_buffer],
+      ctx->group_size);
+
+  std::atomic_thread_fence(std::memory_order_release);
+  ctx->workspace[ctx->group_rank]->states[state_group] = reduce_current;
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    if (i != ctx->group_rank) {
+      wait_buffer_state_until_2(ctx, i, reduce_current, copy_next, state_group);
+    }
+  }
+
+  for (int i = 0; i < ctx->group_size; i++) {
+    int rank = (i + ctx->group_rank) % ctx->group_size;
+    size_t s_off = slice_el_start(chunk_el, rank, ctx->group_size) * el_size;
+    size_t s_bytes = slice_size(chunk_el, rank, ctx->group_size) * el_size;
+    char* src = ctx->distributed_buffer[current_buffer][rank] + s_off;
+    if (s_off + s_bytes <= n1) {
+      parallel_memcpy(p1 + s_off, src, s_bytes);
+    } else if (s_off >= n1) {
+      parallel_memcpy(p2 + (s_off - n1), src, s_bytes);
     } else {
-      distributed_naive_reduce(ctx, data_ptr, data.scalar_type(), chunk_size, chunk_el);
+      size_t first = n1 - s_off;
+      parallel_memcpy(p1 + s_off, src, first);
+      parallel_memcpy(p2, src + first, s_bytes - first);
+    }
+  }
+
+  current_buffer = 1 - current_buffer;
+}
+
+void all_reduce_2_outer_loop(torch::Tensor& data1, torch::Tensor& data2, int64_t handle) {
+  auto* ctx = get_shm_context(handle);
+  const size_t el_size = data1.element_size();
+  const size_t size1 = static_cast<size_t>(data1.numel()) * el_size;
+  const size_t size2 = static_cast<size_t>(data2.numel()) * el_size;
+  const size_t total_size = size1 + size2;
+  if (total_size == 0) {
+    return;
+  }
+  char* ptr1 = static_cast<char*>(data1.data_ptr());
+  char* ptr2 = static_cast<char*>(data2.data_ptr());
+  const auto scalar_type = data1.scalar_type();
+
+  for (size_t offset = 0; offset < total_size; offset += DISTRIBUTED_MAX_BUF_SIZE) {
+    size_t chunk_size =
+        total_size - offset > DISTRIBUTED_MAX_BUF_SIZE ? DISTRIBUTED_MAX_BUF_SIZE : total_size - offset;
+    if (offset + chunk_size <= size1) {
+      all_reduce_chunk(ctx, ptr1 + offset, scalar_type, chunk_size, chunk_size / el_size);
+    } else if (offset >= size1) {
+      all_reduce_chunk(ctx, ptr2 + (offset - size1), scalar_type, chunk_size, chunk_size / el_size);
+    } else {
+      size_t n1 = size1 - offset;
+      size_t n2 = chunk_size - n1;
+      char* p1 = ptr1 + offset;
+      char* p2 = ptr2;
+      if (chunk_size < NAIVE_ALLREDUCE_THRESHOLD) {
+        symmetric_naive_all_reduce_2(
+            ctx, p1, n1, n1 / el_size, p2, n2, n2 / el_size, scalar_type, /*use_distributed_buf=*/false);
+      } else if (ctx->group_size <= 2) {
+        symmetric_naive_all_reduce_2(
+            ctx, p1, n1, n1 / el_size, p2, n2, n2 / el_size, scalar_type, /*use_distributed_buf=*/true);
+      } else {
+        distributed_naive_reduce_2(ctx, p1, n1, n1 / el_size, p2, n2, n2 / el_size, scalar_type);
+      }
     }
   }
 }
