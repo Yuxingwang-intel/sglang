@@ -4,7 +4,128 @@
 #include "gemm.h"
 #include "moe_align.h"
 
+#include <algorithm>
+#include <vector>
+
 namespace {
+inline int64_t moe_cache_budget_bytes() {
+  return int64_t(get_cache_blocks<at::BFloat16>(1)) * sizeof(at::BFloat16);
+}
+
+struct MoeMRange {
+  int64_t begin;
+  int64_t end;
+};
+
+struct MoeBlockingConfig {
+  int64_t merge_mb = 1;
+  int64_t chunk_mb = 1;
+  int64_t macro_n = block_size_n();
+};
+
+// Alignment produces contiguous runs of blocks with the same expert ID.
+// Never merge across experts, or across an arbitrary thread boundary.
+std::vector<MoeMRange> get_expert_ranges(const int32_t* expert_ids, int64_t mb_count) {
+  std::vector<MoeMRange> ranges;
+  for (int64_t begin = 0; begin < mb_count;) {
+    int64_t end = begin + 1;
+    while (end < mb_count && expert_ids[end] == expert_ids[begin]) {
+      ++end;
+    }
+    ranges.push_back({begin, end});
+    begin = end;
+  }
+  return ranges;
+}
+
+std::vector<MoeMRange> make_m_chunks(const std::vector<MoeMRange>& ranges, int64_t chunk_mb) {
+  std::vector<MoeMRange> chunks;
+  for (const auto& range : ranges) {
+    for (int64_t begin = range.begin; begin < range.end; begin += chunk_mb) {
+      chunks.push_back({begin, std::min(range.end, begin + chunk_mb)});
+    }
+  }
+  return chunks;
+}
+
+// Conservative regression-recovery policy. The merge caps are explicit
+// tuning bounds, not architectural limits: avoid trading N-cache reuse for
+// very large BRGEMM M until larger shapes have been benchmarked.
+constexpr int64_t kStage1MergeLimit = 2;
+constexpr int64_t kStage2MergeLimit = 4;
+
+MoeBlockingConfig select_moe_blocking(
+    const std::vector<MoeMRange>& ranges,
+    int64_t gemm_k,
+    int64_t output_n,
+    int64_t num_threads,
+    bool stage1) {
+  constexpr int64_t BM = block_size_m();
+  constexpr int64_t PN = block_size_n();
+  constexpr int64_t scalar_bytes = sizeof(at::BFloat16);
+  const int64_t num_weights = stage1 ? 2 : 1;
+  const int64_t budget = moe_cache_budget_bytes();
+  const int64_t packed_nb = div_up(output_n, PN);
+
+  const int64_t a_block_bytes = BM * gemm_k * scalar_bytes;
+  const int64_t b_block_bytes = PN * gemm_k * scalar_bytes * num_weights;
+  const int64_t c_block_bytes = BM * PN * sizeof(float) * num_weights;
+  int64_t max_expert_mb = 0;
+  for (const auto& range : ranges) {
+    max_expert_mb = std::max(max_expert_mb, range.end - range.begin);
+  }
+  if (max_expert_mb == 0) {
+    return {};
+  }
+  const int64_t merge_limit = std::min(
+      max_expert_mb, stage1 ? kStage1MergeLimit : kStage2MergeLimit);
+  const int64_t max_merge = std::min(
+      merge_limit, std::max<int64_t>(1, (budget - b_block_bytes) / (a_block_bytes + c_block_bytes)));
+
+  // Count logical tasks only; parallel_2d owns the actual partitioning.
+  const auto chunk_count = [&](int64_t chunk) {
+    int64_t count = 0;
+    for (const auto& range : ranges) {
+      count += div_up(range.end - range.begin, chunk);
+    }
+    return count;
+  };
+  const int64_t threads = std::max<int64_t>(1, num_threads);
+  // Do not require more parallelism than the unmerged packed-block path has.
+  const int64_t target_tasks = std::min(threads, chunk_count(1) * packed_nb);
+
+  // Choose a bounded compute M first. Keep Stage 2's C scratch at packed-N
+  // width: its existing N-major loop groups weights in cache separately.
+  for (int64_t merge = max_merge; merge >= 1; --merge) {
+    if (merge * (a_block_bytes + c_block_bytes) + b_block_bytes > budget) {
+      continue;
+    }
+    if (chunk_count(merge) * packed_nb < target_tasks) {
+      continue;
+    }
+    if (!stage1) {
+      return {merge, merge, PN};
+    }
+
+    // Gather a cache-fitting run of M blocks, independently of compute M.
+    // Use multiples of merge so GEMM groups never straddle gather chunks.
+    const int64_t max_chunk = std::min(
+        max_expert_mb, (budget - b_block_bytes - merge * c_block_bytes) / a_block_bytes);
+    for (int64_t chunk = (max_chunk / merge) * merge; chunk >= merge; chunk -= merge) {
+      const int64_t chunks = chunk_count(chunk);
+      const int64_t max_n_blocks = std::min(
+          packed_nb, (budget - chunk * a_block_bytes) / (b_block_bytes + merge * c_block_bytes));
+      for (int64_t n_blocks = max_n_blocks; n_blocks >= 1; --n_blocks) {
+        const int64_t macro_n = n_blocks * PN;
+        if (chunks * div_up(output_n, macro_n) >= target_tasks) {
+          return {merge, chunk, macro_n};
+        }
+      }
+    }
+  }
+  // Baseline packed block, including when one block exceeds the cache budget.
+  return {};
+}
 
 // [NOTE]: Fused MoE kernel with AMX
 //
@@ -321,160 +442,233 @@ void fused_experts_kernel_impl(
     int64_t E,
     int64_t topk,
     int64_t num_tokens_post_pad,
+    int64_t a_chunk_mb,
+    int64_t macro_n1,
+    int64_t macro_n2,
+    int64_t stage1_merge_mb,
+    int64_t stage2_merge_mb,
     float alpha,
     float limit,
     CPUActMethod act_func,
     bool with_bias) {
   // handle 2 tiles per block
   constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t stage1_c_elements = BLOCK_M * stage1_merge_mb * macro_n1;
+  const int64_t scratch_c_elements =
+      std::max(2 * stage1_c_elements, BLOCK_M * stage2_merge_mb * macro_n2);
+  const int64_t max_stage2_m = BLOCK_M * stage2_merge_mb;
 
   // stage 1: intermediate_cache1 = silu(hidden_states @ w1)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
-  const int64_t NB = div_up(N, BLOCK_N);
+  const int64_t NB = div_up(N, macro_n1);
 
   // strides for w1: [E, 2N, K]
-  TORCH_CHECK(N % BLOCK_N == 0, "Fixme when N is not multiples of ", BLOCK_N);
+  TORCH_CHECK(N % block_size_n() == 0, "Fixme when N is not multiples of ", block_size_n());
 
+  // convert_weight_packed stores VNNI weights in block_size_n() column blocks.
+  constexpr int64_t PACKED_BLOCK_N = block_size_n();
   const int64_t stride_e = 2 * N * K;
   const int64_t stride_n = K;
 
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
   const bool use_brgemm = can_use_brgemm<scalar_t>(avg_M);
+  auto run_stage1_tile = [&](int64_t mb, int64_t mb_end, int64_t nb, const scalar_t* A, int tid) {
+    float* __restrict__ C0 = C_tmp + tid * scratch_c_elements;
+    float* __restrict__ C1 = C0 + stage1_c_elements;
+    int64_t n_size = std::min(N - nb * macro_n1, macro_n1);
 
-  // here we only parallel on half of 2N to fuse silu_and_mul with gemm
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    // get local pointers
-    int tid = get_thread_num();
-    scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
-    float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
-    float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
+    int32_t expert_id = expert_ids[mb];
+    const int64_t output_n = nb * macro_n1;
 
-    loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      // nb_upper from top half and nb_lower from bottom half
-      int64_t nb_upper = nb, nb_lower = nb + NB;
-      int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
+    const int64_t output_m = offsets[mb];
+    const int64_t m_size = offsets[mb_end] - output_m;
 
-      // B shape [K, n_size] in vnni format
-      int32_t expert_id = expert_ids[mb];
-      const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
-      const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
-      const float* __restrict__ B0_bias = w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N;
-      const float* __restrict__ B1_bias = w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N;
+    if (use_brgemm) {
+      for (int64_t packed_n = 0; packed_n < n_size; packed_n += PACKED_BLOCK_N) {
+        const int64_t packed_n_size = std::min(PACKED_BLOCK_N, n_size - packed_n);
+        const scalar_t* __restrict__ B0 =
+            packed_w1 + expert_id * stride_e + (output_n + packed_n) * stride_n;
+        const scalar_t* __restrict__ B1 =
+            packed_w1 + expert_id * stride_e + (N + output_n + packed_n) * stride_n;
 
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-
-      if (nb_offset == 0) {
-        // 1.a load A
-        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-        for (int64_t m = 0; m < m_size; ++m) {
-          int32_t index = A_ids[m] / topk;
-          copy_stub(A + m * K, input + index * K, K);
-        }
-      }
-
-      if (use_brgemm) {
-        // 1.b gemm: C0 = A @ B0
         at::native::cpublas::brgemm(
             /* M     */ m_size,
-            /* N     */ n_size,
+            /* N     */ packed_n_size,
             /* K     */ K,
             /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
+            /* ldb   */ packed_n_size,
+            /* ldc   */ macro_n1,
             /* add_C */ false,
             /* A     */ A,
             /* B     */ B0,
-            /* C     */ C0);
+            /* C     */ C0 + packed_n);
 
-        // 1.c gemm: C1 = A @ B1
         at::native::cpublas::brgemm(
+            /* M     */ m_size,
+            /* N     */ packed_n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ packed_n_size,
+            /* ldc   */ macro_n1,
+            /* add_C */ false,
+            /* A     */ A,
+            /* B     */ B1,
+            /* C     */ C1 + packed_n);
+      }
+    } else {
+      // the fused path below hardcodes SiLU in its store step
+      if (act_func != CPUActMethod::silu_and_mul || with_bias) {
+        const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + output_n * stride_n;
+        const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + (N + output_n) * stride_n;
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B     */ B0,
+            /* C     */ C0,
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ K,
             /* lda   */ K,
             /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
+            /* ldc   */ macro_n1);
+        tinygemm_kernel(
             /* A     */ A,
             /* B     */ B1,
-            /* C     */ C1);
-
+            /* C     */ C1,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ macro_n1);
       } else {
-        const int64_t offset = offsets[mb];
-        // the fused path below hardcodes SiLU in its store step
-        if (act_func != CPUActMethod::silu_and_mul) {
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B     */ B0,
-              /* C     */ C0,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ BLOCK_N);
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B     */ B1,
-              /* C     */ C1,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ BLOCK_N);
-        } else {
-          // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B0    */ B0,
-              /* B1    */ B1,
-              /* C     */ ic1 + offset * N + nb * BLOCK_N,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ N);
+        const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + output_n * stride_n;
+        const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + (N + output_n) * stride_n;
+        // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
+        tinygemm_kernel(
+            /* A     */ A,
+            /* B0    */ B0,
+            /* B1    */ B1,
+            /* C     */ ic1 + output_m * N + nb * macro_n1,
+            /* M     */ m_size,
+            /* N     */ n_size,
+            /* K     */ K,
+            /* lda   */ K,
+            /* ldb   */ n_size,
+            /* ldc   */ N);
+      }
+    }
+    if (with_bias) {
+      const float* __restrict__ B0_bias = w1_bias + expert_id * 2 * N + output_n;
+      const float* __restrict__ B1_bias = w1_bias + expert_id * 2 * N + N + output_n;
+      for (int64_t m = 0; m < m_size; ++m) {
+        add_bias_stub(C0 + m * macro_n1, B0_bias, n_size);
+        add_bias_stub(C1 + m * macro_n1, B1_bias, n_size);
+      }
+    }
+    // 1.d activation and mul
+    if (act_func == CPUActMethod::silu_and_mul && (use_brgemm || with_bias)) {
+      for (int64_t m = 0; m < m_size; ++m) {
+        silu_and_mul_stub(
+          ic1 + (output_m + m) * N + nb * macro_n1,
+          C0 + m * macro_n1,
+          C1 + m * macro_n1,
+          n_size);
+      }
+    } else if (act_func == CPUActMethod::gelu_and_mul) {
+      for (int64_t m = 0; m < m_size; ++m) {
+        gelu_and_mul_stub(
+          ic1 + (output_m + m) * N + nb * macro_n1,
+          C0 + m * macro_n1,
+          C1 + m * macro_n1,
+          n_size);
+      }
+    } else if (act_func == CPUActMethod::swiglu) {
+      for (int64_t m = 0; m < m_size; ++m) {
+        scalar_t* __restrict__ ic1_row = ic1 + (output_m + m) * N;
+        clamp_sigmoid_and_mul_stub(
+          ic1_row + nb * macro_n1 / 2, C0 + m * macro_n1, n_size / 2, alpha, limit);
+        clamp_sigmoid_and_mul_stub(
+          ic1_row + N / 2 + nb * macro_n1 / 2, C1 + m * macro_n1, n_size / 2, alpha, limit);
+      }
+    }
+  };
+
+  if (MB == 0) {
+    return;
+  }
+  const auto expert_ranges = use_brgemm ? get_expert_ranges(expert_ids, MB) : std::vector<MoeMRange>{};
+  if (use_brgemm && a_chunk_mb > 1) {
+    const auto chunks = make_m_chunks(expert_ranges, a_chunk_mb);
+    parallel_2d(static_cast<int64_t>(chunks.size()), NB, [&](int64_t group0, int64_t group1, int64_t nb0, int64_t nb1) {
+      if (group0 >= group1 || nb0 >= nb1) {
+        return;
+      }
+      const int tid = get_thread_num();
+      scalar_t* A_chunk = A_tmp + tid * a_chunk_mb * BLOCK_M * K;
+      // Gather chunk boundaries are independent of compute-M boundaries.
+      for (int64_t group = group0; group < group1; ++group) {
+        const int64_t mb_begin = chunks[group].begin;
+        const int64_t mb_end = chunks[group].end;
+
+        for (int64_t mb = mb_begin; mb < mb_end; ++mb) {
+          const int64_t m_size = offsets[mb + 1] - offsets[mb];
+          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+          scalar_t* A = A_chunk + (offsets[mb] - offsets[mb_begin]) * K;
+          for (int64_t m = 0; m < m_size; ++m) {
+            const int32_t index = A_ids[m] / topk;
+            copy_stub(A + m * K, input + index * K, K);
+          }
+        }
+
+        for (int64_t nb = nb0; nb < nb1; ++nb) {
+          for (int64_t mb = mb_begin; mb < mb_end;) {
+            int64_t merge_end = mb + 1;
+            while (merge_end < mb_end && merge_end - mb < stage1_merge_mb &&
+                   expert_ids[merge_end] == expert_ids[mb]) {
+              ++merge_end;
+            }
+            const scalar_t* A = A_chunk + (offsets[mb] - offsets[mb_begin]) * K;
+            run_stage1_tile(mb, merge_end, nb, A, tid);
+            mb = merge_end;
+          }
         }
       }
-      if (with_bias) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
-          add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
-        }
-      }
-      // 1.d activation and mul
-      const int64_t offset = offsets[mb];
-      if (act_func == CPUActMethod::silu_and_mul && use_brgemm) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          silu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
-        }
-      } else if (act_func == CPUActMethod::gelu_and_mul) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          gelu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
-        }
-      } else if (act_func == CPUActMethod::swiglu) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          scalar_t* __restrict__ ic1_row = ic1 + (offset + m) * N;
-          clamp_sigmoid_and_mul_stub(ic1_row + nb * BLOCK_N / 2, C0 + m * BLOCK_N, BLOCK_N / 2, alpha, limit);
-          clamp_sigmoid_and_mul_stub(ic1_row + N / 2 + nb * BLOCK_N / 2, C1 + m * BLOCK_N, BLOCK_N / 2, alpha, limit);
-        }
+
+      at::native::cpublas::brgemm_release();
+    });
+  } else {
+    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+      const int tid = get_thread_num();
+      scalar_t* A = A_tmp + tid * BLOCK_M * K;
+      const int64_t cache_tile_elements =
+          BLOCK_M * K + macro_n1 * K * 2 + 2 * BLOCK_M * macro_n1 * sizeof(float) / sizeof(scalar_t);
+      loop_2d<scalar_t>(
+          mb0, mb1, nb0, nb1, cache_tile_elements, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+            if (nb_offset == 0) {
+              const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+              for (int64_t m = 0; m < offsets[mb + 1] - offsets[mb]; ++m) {
+                const int32_t index = A_ids[m] / topk;
+                copy_stub(A + m * K, input + index * K, K);
+              }
+            }
+            run_stage1_tile(mb, mb + 1, nb, A, tid);
+          });
+
+      if (use_brgemm) {
+        at::native::cpublas::brgemm_release();
       }
     });
-
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
-  });
+  }
 
   // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
   //   w2 : [E, K, N] as [E, OC, IC]
   const int64_t OC = K;  // rename K as OC
   const int64_t IC = N;  // rename N as IC
-  const int64_t MB2 = MB;
-  const int64_t NB2 = div_up(OC, BLOCK_N);
+  const auto stage2_chunks = use_brgemm && stage2_merge_mb > 1
+      ? make_m_chunks(expert_ranges, stage2_merge_mb)
+      : std::vector<MoeMRange>{};
+  const int64_t MB2 = stage2_chunks.empty() ? MB : static_cast<int64_t>(stage2_chunks.size());
+  const int64_t NB2 = div_up(OC, macro_n2);
   const int64_t stride_e2 = OC * IC;
   const int64_t stride_oc = IC;
 
@@ -483,61 +677,82 @@ void fused_experts_kernel_impl(
     // get local pointers
     int tid = get_thread_num();
     // we won't be using C1 for gemm2
-    float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+    float* __restrict__ C = C_tmp + tid * scratch_c_elements;
 
-    loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-      int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
+    const int64_t a_tile_bytes = max_stage2_m * IC * sizeof(scalar_t);
+    const int64_t b_tile_bytes = macro_n2 * IC * sizeof(scalar_t);
+    const int64_t c_tile_bytes = max_stage2_m * macro_n2 * sizeof(float);
+    // Keep one packed-N accumulator and reuse a wider group of weights
+    // across consecutive M groups. Do not allocate C for the whole N group.
+    const int64_t cache_blocks_nb =
+        std::max<int64_t>(1, (moe_cache_budget_bytes() - a_tile_bytes - c_tile_bytes) / b_tile_bytes);
 
-      // A ptr from ic1 of [M * topk, N] in sorted order
-      // so as to avoid copy A to tmp buffer again
-      const scalar_t* __restrict__ A = ic1 + offsets[mb] * N;
-      const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+    for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_nb) {
+      const int64_t nb_end = std::min(nbb + cache_blocks_nb, nb1);
+      for (int64_t group = mb0; group < mb1; ++group) {
+        const int64_t mb_s = stage2_chunks.empty() ? group : stage2_chunks[group].begin;
+        const int64_t mb_end = stage2_chunks.empty() ? group + 1 : stage2_chunks[group].end;
+        const int32_t expert_id = expert_ids[mb_s];
 
-      // B shape [IC, n_size] in vnni format
-      int32_t expert_id = expert_ids[mb];
-      const scalar_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
-      const float* __restrict__ B_bias = w2_bias + expert_id * OC + nb * BLOCK_N;
+        const int64_t m_start = offsets[mb_s];
+        const int64_t m_size = offsets[mb_end] - m_start;
+        const scalar_t* __restrict__ A = ic1 + m_start * IC;
 
-      // 2.a gemm: C = A @ B
-      if (use_brgemm) {
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ IC,
-            /* lda   */ IC,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ A,
-            /* B     */ B,
-            /* C     */ C);
-      } else {
-        tinygemm_kernel(
-            /* A     */ A,
-            /* B     */ B,
-            /* C     */ C,
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ IC,
-            /* lda   */ IC,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N);
-      }
+        for (int64_t nb = nbb; nb < nb_end; ++nb) {
+          const int64_t n_size = std::min(OC - nb * macro_n2, macro_n2);
+          const int64_t output_n = nb * macro_n2;
 
-      if (with_bias) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          add_bias_stub(C + m * BLOCK_N, B_bias, n_size);
+          if (use_brgemm) {
+            for (int64_t packed_n = 0; packed_n < n_size; packed_n += PACKED_BLOCK_N) {
+              const int64_t packed_n_size = std::min(PACKED_BLOCK_N, n_size - packed_n);
+              const scalar_t* __restrict__ B =
+                  packed_w2 + expert_id * stride_e2 + (output_n + packed_n) * stride_oc;
+              at::native::cpublas::brgemm(
+                  /* M     */ m_size,
+                  /* N     */ packed_n_size,
+                  /* K     */ IC,
+                  /* lda   */ IC,
+                  /* ldb   */ packed_n_size,
+                  /* ldc   */ macro_n2,
+                  /* add_C */ false,
+                  /* A     */ A,
+                  /* B     */ B,
+                  /* C     */ C + packed_n);
+            }
+          } else {
+            const scalar_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + output_n * stride_oc;
+            tinygemm_kernel(
+                /* A     */ A,
+                /* B     */ B,
+                /* C     */ C,
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ IC,
+                /* lda   */ IC,
+                /* ldb   */ n_size,
+                /* ldc   */ macro_n2);
+          }
+
+          if (with_bias) {
+            const float* __restrict__ B_bias = w2_bias + expert_id * OC + output_n;
+            for (int64_t m = 0; m < m_size; ++m) {
+              add_bias_stub(C + m * macro_n2, B_bias, n_size);
+            }
+          }
+          // Routing IDs are block-padded, but ic1/C contain only valid rows.
+          for (int64_t mb = mb_s; mb < mb_end; ++mb) {
+            const int32_t* ids = sorted_ids + mb * BLOCK_M;
+            const int64_t row0 = offsets[mb] - m_start;
+            const int64_t rows = offsets[mb + 1] - offsets[mb];
+            for (int64_t m = 0; m < rows; ++m) {
+              const int32_t index = ids[m];
+              const float weight = topk_weights[index];
+              copy_mul_stub(ic2 + index * K + output_n, C + (row0 + m) * macro_n2, weight, n_size);
+            }
+          }
         }
       }
-      // 2.b copy from C to ic2 in original order
-      //   and also mul topk_weights in float32
-      for (int64_t m = 0; m < m_size; ++m) {
-        int32_t index = A_ids[m];
-        float weight = topk_weights[index];
-        copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
-      }
-    });
+    }
 
     if (use_brgemm) {
       at::native::cpublas::brgemm_release();
@@ -903,8 +1118,8 @@ at::Tensor fused_experts_cpu(
   // unlike triton kernel, we fuse silu with gemm1 so only need 2 intermediate_caches:
   //   1. intermediate_cache1 : [M * topk, N]
   //   2. intermediate_cache2 : [M * topk, K]
-  //   3. A_tmp : [T, BLOCK_M * K]
-  //   4. C_tmp : [T, 2 * BLOCK_M * BLOCK_N]
+  //   3. A_tmp : [T, a_chunk_mb * BLOCK_M * K]
+  //   4. C_tmp : [T, max(2 * M1 * macro_N1, M2 * macro_N2)]
   //
   // for int8 w8a8:
   //   5. Aq_tmp : [M, K] or [M * topk, N]
@@ -920,11 +1135,33 @@ at::Tensor fused_experts_cpu(
   //   7. As_tmp : [M * topk]
   //   8. dqB_tmp : [T, cache_size_per_thread]
   //
+  const int64_t avg_M = std::max(int64_t(1), M * topk / E);
+  const bool unquant_use_brgemm = moe_comp_method == CPUQuantMethod::BF16 && st == at::kBFloat16 &&
+    can_use_brgemm<at::BFloat16>(avg_M);
+  MoeBlockingConfig config1, config2;
+  if (unquant_use_brgemm) {
+    const auto ranges = get_expert_ranges(expert_ids, div_up(num_tokens_post_pad, BLOCK_M));
+    config1 = select_moe_blocking(ranges, K, N, num_threads, /*stage1=*/true);
+    config2 = select_moe_blocking(ranges, N, K, num_threads, /*stage1=*/false);
+  }
+  const int64_t stage1_merge_mb = config1.merge_mb;
+  const int64_t stage2_merge_mb = config2.merge_mb;
+  const int64_t macro_n1 = config1.macro_n;
+  const int64_t macro_n2 = config2.macro_n;
+  const int64_t a_chunk_mb = config1.chunk_mb;
+  const int64_t scratch_c_elements = std::max(
+      2 * BLOCK_M * stage1_merge_mb * macro_n1, BLOCK_M * stage2_merge_mb * macro_n2);
+      const int64_t a_element_size =
+    (moe_comp_method == CPUQuantMethod::INT8_W8A8 ||
+     moe_comp_method == CPUQuantMethod::INT4_W4A8)
+        ? 1 : 2;
+
+const int64_t a_tmp_bytes =
+    num_threads * a_chunk_mb * BLOCK_M * K * a_element_size;
   int64_t buffer_size_nbytes =
       M * topk * N * 2 + M * topk * K * 2 +
-      num_threads * BLOCK_M * K *
-          (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8 ? 1 : 2) +
-      num_threads * 2 * BLOCK_M * BLOCK_N * sizeof(float);
+       + a_tmp_bytes +
+      num_threads * scratch_c_elements * sizeof(float);
 
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
     buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
@@ -1106,7 +1343,7 @@ at::Tensor fused_experts_cpu(
           act_func);
     } else {
       scalar_t* __restrict__ A_tmp = intermediate_cache2 + M * topk * K;
-      float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
+      float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * a_chunk_mb * BLOCK_M * K));
       bool with_bias = w1_bias.has_value();
 
       fused_experts_kernel_impl<scalar_t>(
@@ -1130,6 +1367,11 @@ at::Tensor fused_experts_cpu(
           E,
           topk,
           num_tokens_post_pad,
+          a_chunk_mb,
+          macro_n1,
+          macro_n2,
+          stage1_merge_mb,
+          stage2_merge_mb,
           alpha.has_value() ? float(alpha.value()) : 0,
           limit.has_value() ? float(limit.value()) : 0,
           act_func,
