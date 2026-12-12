@@ -117,8 +117,27 @@ MoeBlockingConfig select_moe_blocking(
           packed_nb, (budget - chunk * a_block_bytes) / (b_block_bytes + merge * c_block_bytes));
       for (int64_t n_blocks = max_n_blocks; n_blocks >= 1; --n_blocks) {
         const int64_t macro_n = n_blocks * PN;
-        if (chunks * div_up(output_n, macro_n) >= target_tasks) {
-          return {merge, chunk, macro_n};
+        const int64_t macro_nb = div_up(output_n, macro_n);
+        if (chunks * macro_nb >= target_tasks) {
+          // Preserve the cache-fitting compute tile selected above. For wide
+          // expert weights, enlarge only the gather buffer so consecutive
+          // compute-M groups can reuse the same N tile before advancing N.
+          // The gather buffer has its own existing cache budget; only the
+          // active compute-M slice is charged to the compute working set.
+          // This is a bounded cache-reuse heuristic, not a residency guarantee.
+          int64_t gather_mb = chunk;
+          if (merge > 1 && macro_nb > 1 &&
+              packed_nb * b_block_bytes + merge * (a_block_bytes + c_block_bytes) > budget) {
+            const int64_t gather_limit = std::min(max_expert_mb, budget / a_block_bytes);
+            for (int64_t candidate = (gather_limit / merge) * merge;
+                 candidate > chunk; candidate -= merge) {
+              if (chunk_count(candidate) * macro_nb >= target_tasks) {
+                gather_mb = candidate;
+                break;
+              }
+            }
+          }
+          return {merge, gather_mb, macro_n};
         }
       }
     }
@@ -605,7 +624,9 @@ void fused_experts_kernel_impl(
       }
       const int tid = get_thread_num();
       scalar_t* A_chunk = A_tmp + tid * a_chunk_mb * BLOCK_M * K;
-      // Gather chunk boundaries are independent of compute-M boundaries.
+      // Each expert-local super chunk is gathered once per thread's N range.
+      // Traverse N first inside the chunk, reusing each weight tile across
+      // compute-M groups without re-gathering the activation.
       for (int64_t group = group0; group < group1; ++group) {
         const int64_t mb_begin = chunks[group].begin;
         const int64_t mb_end = chunks[group].end;
@@ -622,11 +643,8 @@ void fused_experts_kernel_impl(
 
         for (int64_t nb = nb0; nb < nb1; ++nb) {
           for (int64_t mb = mb_begin; mb < mb_end;) {
-            int64_t merge_end = mb + 1;
-            while (merge_end < mb_end && merge_end - mb < stage1_merge_mb &&
-                   expert_ids[merge_end] == expert_ids[mb]) {
-              ++merge_end;
-            }
+            // make_m_chunks already guarantees an expert-local range.
+            const int64_t merge_end = std::min(mb_end, mb + stage1_merge_mb);
             const scalar_t* A = A_chunk + (offsets[mb] - offsets[mb_begin]) * K;
             run_stage1_tile(mb, merge_end, nb, A, tid);
             mb = merge_end;
@@ -1151,17 +1169,11 @@ at::Tensor fused_experts_cpu(
   const int64_t a_chunk_mb = config1.chunk_mb;
   const int64_t scratch_c_elements = std::max(
       2 * BLOCK_M * stage1_merge_mb * macro_n1, BLOCK_M * stage2_merge_mb * macro_n2);
-      const int64_t a_element_size =
-    (moe_comp_method == CPUQuantMethod::INT8_W8A8 ||
-     moe_comp_method == CPUQuantMethod::INT4_W4A8)
-        ? 1 : 2;
-
-const int64_t a_tmp_bytes =
-    num_threads * a_chunk_mb * BLOCK_M * K * a_element_size;
+  const int64_t a_element_size =
+      (moe_comp_method == CPUQuantMethod::INT8_W8A8 || moe_comp_method == CPUQuantMethod::INT4_W4A8) ? 1 : 2;
+  const int64_t a_tmp_bytes = num_threads * a_chunk_mb * BLOCK_M * K * a_element_size;
   int64_t buffer_size_nbytes =
-      M * topk * N * 2 + M * topk * K * 2 +
-       + a_tmp_bytes +
-      num_threads * scratch_c_elements * sizeof(float);
+      M * topk * N * 2 + M * topk * K * 2 + a_tmp_bytes + num_threads * scratch_c_elements * sizeof(float);
 
   if (moe_comp_method == CPUQuantMethod::INT8_W8A8) {
     buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
