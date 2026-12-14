@@ -78,6 +78,7 @@ class TransformFacts(msgspec.Struct, frozen=True):
     """What an OutputTransform declares (see OutputTransform)."""
 
     before_reduce_scatter: bool = False
+    completing_fusions = ()
 
     @classmethod
     def of(cls, transform) -> Optional["TransformFacts"]:

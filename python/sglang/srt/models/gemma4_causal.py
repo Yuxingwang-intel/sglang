@@ -42,6 +42,9 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
 )
+from sglang.srt.layers.layer_boundary.fusions.gemma4_cpu import (
+    output_transform as cpu_gemma4_output_transform,
+)
 from sglang.srt.layers.layer_boundary.output import OutputTransform
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
@@ -732,8 +735,13 @@ class Gemma4DecoderLayer(nn.Module):
         too (see make_layers). The attention's output norm is its output
         transform."""
         enable_moe_block = cls._enable_moe_block(config)
+        attn_transform = (
+            cpu_gemma4_output_transform(post_attention_layernorm)
+            if _is_cpu and post_attention_layernorm is not None
+            else OutputTransform(post_attention_layernorm)
+        )
         return (
-            declare_attn(output_transform=OutputTransform(post_attention_layernorm)),
+            declare_attn(output_transform=attn_transform),
             declare_ffn(
                 sparse=enable_moe_block,
                 next_layer_sparse=enable_moe_block,

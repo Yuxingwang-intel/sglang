@@ -167,9 +167,11 @@ class _TransformedRead:
     transform: OutputTransform
 
     is_plain_norm = False
-    # The inner read's kernels read the stream directly and would skip the
-    # transform, so none is offered.
-    completing_fusions = ()
+
+    @property
+    def completing_fusions(self):
+        return self.transform.completing_fusions if self.inner.is_plain_norm else ()
+
     gathering_reads = ()
 
     @property

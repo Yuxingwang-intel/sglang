@@ -13,12 +13,15 @@
 # ==============================================================================
 """Outputs that carry work their consumer still owes."""
 
-from typing import Callable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import msgspec
 import torch
 
 from sglang.srt.distributed import GroupCoordinator
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 
 
 class OutputTransform(msgspec.Struct, frozen=True):
@@ -35,6 +38,9 @@ class OutputTransform(msgspec.Struct, frozen=True):
 
     apply: Callable[[torch.Tensor], torch.Tensor]
     before_reduce_scatter: bool = False
+    # These kernels include this transform, the producer update and consumer read;
+    # the inner read's kernels cannot skip an arbitrary output transform.
+    completing_fusions: Tuple["ReadoutFusion", ...] = ()
 
 
 class SumImplementation(msgspec.Struct, frozen=True):

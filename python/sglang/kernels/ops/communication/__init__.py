@@ -15,6 +15,15 @@ from sglang.kernels.spec import (
 
 __all__ = []
 
+register_kernel(
+    KernelSpec(
+        op="communication.shm_allreduce_gemma_norm",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.communication.gemma4_cpu:shm_allreduce_gemma_norm",
+        capabilities=frozenset({CapabilityRequirement.CPU}),
+    )
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (

@@ -1438,3 +1438,63 @@ void fused_qk_norm_rope_cpu(
         rotary_dim);
   });
 }
+
+
+// Internal row helper for SHM communication fusion. No nested parallelism.
+#if defined(__x86_64__)
+void shm_reduce_bf16_row(at::BFloat16* out, const char* const* sources,
+                         int group_size, int64_t row, int64_t d);
+#endif
+namespace {
+inline void ar_post_norm_row(at::BFloat16* out, const at::BFloat16* x,
+                             const NormParams& p, int d) {
+#if defined(CPU_CAPABILITY_AVX512)
+#define AR_NORM_CASE(DIM) case DIM: \
+  NormReduce<NormMode::RMSNorm, at::BFloat16, at::BFloat16, DIM, false>::apply(out, x, nullptr, p); return
+  switch (d) {
+    AR_NORM_CASE(32);
+    AR_NORM_CASE(64);
+    AR_NORM_CASE(128);
+    AR_NORM_CASE(256);
+    AR_NORM_CASE(512);
+    default: break;
+  }
+#undef AR_NORM_CASE
+#endif
+  NormReduceGeneric<NormMode::RMSNorm, at::BFloat16, false>::apply(out, x, nullptr, nullptr, p, d);
+}
+} // namespace
+
+void gemma4_ar_norm_rows(
+    at::Tensor& input, at::Tensor& residual,
+    const at::Tensor& post_weight, const at::Tensor& pre_weight,
+    double post_eps, double pre_eps, int64_t row_start, int64_t rows,
+    const char* const* sources, int group_size) {
+  using scalar_t = at::BFloat16;
+  NormParams post{input, static_cast<float>(post_eps)};
+  post.weight = post_weight.data_ptr();
+  NormParams pre{input, static_cast<float>(pre_eps)};
+  pre.weight = pre_weight.data_ptr();
+  const int d = static_cast<int>(input.size(1));
+  auto* x = input.data_ptr<scalar_t>();
+  auto* r = residual.data_ptr<scalar_t>();
+  at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
+    std::vector<scalar_t> scratch(static_cast<size_t>(sources ? 2 : 1) * d);
+    auto* post_norm = scratch.data();
+    for (int64_t i = begin; i < end; ++i) {
+      const int64_t offset = (row_start + i) * static_cast<int64_t>(d);
+      const scalar_t* reduced = x + offset;
+#if defined(__x86_64__)
+      if (sources) {
+        auto* tmp = scratch.data() + d;
+        shm_reduce_bf16_row(tmp, sources, group_size, i, d);
+        reduced = tmp;
+      }
+#endif
+      ar_post_norm_row(post_norm, reduced, post, d);
+      // Keep the original unrounded FP32 residual sum for variance and output.
+      NormReduceGeneric<NormMode::RMSNorm, scalar_t, true>::apply(
+          x + offset, post_norm, nullptr, r + offset, pre, d);
+    }
+  });
+}

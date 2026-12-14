@@ -564,6 +564,10 @@ def register_fake_ops(tp_size: int):
     if _CPU_COMPILE_FAKE_OPS_REGISTERED:
         return
 
+    # The Gemma4 fused collective already registers Meta in C++; Inductor
+    # still needs an opaque fallback for its communication and in-place writes.
+    _CPU_COMPILE_FAKE_OPS.add("shm_allreduce_gemma_norm_cpu")
+
     def add_position_dependency(output, positions):
         position_zero = positions.to(output.dtype).sum() * 0
         return output + position_zero

@@ -19,14 +19,18 @@ from sglang.srt.layers.layer_boundary.contracts import (
     BatchVariant,
     StageKind,
 )
+from sglang.srt.layers.layer_boundary.fusions import gemma4_cpu
 from sglang.srt.layers.layer_boundary.layout import SumGroup
+from sglang.srt.layers.layer_boundary.output import OutputTransform, SumImplementation
 from sglang.srt.layers.layer_boundary.residual import batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.boundary_fixtures import build_stages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -334,6 +338,129 @@ class TestBoundaryIntegrations(unittest.TestCase):
                 SimpleNamespace(forward_mode=ForwardMode.DECODE),
                 torch.arange(num_tokens),
             )
+
+
+class TestGemma4CpuBoundary(CustomTestCase):
+    def _run_boundary(
+        self,
+        *,
+        fused=True,
+        completed=False,
+        custom_sum=False,
+        subgroup=False,
+        dtype=torch.bfloat16,
+        noncontiguous=False,
+        capture=False,
+    ):
+        calls = []
+        captures = []
+        post_norm = RMSNorm(17, eps=1e-5, weight_dtype=torch.bfloat16, force_native=True)
+        pre_norm = RMSNorm(17, eps=1e-6, weight_dtype=torch.bfloat16, force_native=True)
+        torch.manual_seed(42)
+        partial = torch.randn(3, 17, dtype=dtype)
+        if noncontiguous:
+            partial = partial.t().contiguous().t()
+        residual = torch.randn_like(partial)
+        saved_residual = residual.clone()
+        saved_partial = partial.clone()
+
+        def all_reduce(value, *args, **kwargs):
+            calls.append("custom" if custom_sum else "all_reduce")
+            return value * 2
+
+        def fused_kernel(*, input, residual, **kwargs):
+            calls.append("fused")
+            self.assertIs(input, partial)
+            self.assertIs(residual, fb.residual_stream.residual)
+            normed = post_norm.forward_native(input * 2)
+            output, updated = pre_norm.forward_native(normed, residual)
+            input.copy_(output)
+            residual.copy_(updated)
+
+        parallel = fixture.parallel_of(attn_dp=1, attn_tp=2)
+        parallel.attn_tp_group.world_size = 2
+        parallel.attn_tp_group.local_size = 2
+        parallel.attn_tp_group.all_reduce = all_reduce
+        if subgroup:
+            parallel.tp_group.ranks = [0, 1, 2, 3]
+        transform = gemma4_cpu.output_transform(post_norm)
+        if not fused:
+            transform = OutputTransform(post_norm)
+        with (
+            fixture.planning(parallel),
+            patch.object(gemma4_cpu, "get_parallel", return_value=parallel),
+            patch.object(gemma4_cpu, "is_shm_available", return_value=True),
+            patch.object(gemma4_cpu, "shm_allreduce_gemma_norm", side_effect=fused_kernel),
+            patch_communicator("attn_tp_all_reduce", all_reduce),
+        ):
+            attn, ffn, next_attn = build_stages(
+                (
+                    declare_attn(
+                        output_transform=transform,
+                        sum_impl=SumImplementation(all_reduce) if custom_sum else None,
+                    ),
+                    fixture.Norm(),
+                ),
+                (declare_ffn(update=REPLACE_AT_EXIT), pre_norm),
+                (declare_attn(), fixture.Norm()),
+            )
+            fb = SimpleNamespace(
+                residual_stream=ResidualStream(residual),
+                forward_mode=ForwardMode.DECODE,
+            )
+            if capture:
+                def capture_output(value, *, owned=False):
+                    self.assertFalse(owned)
+                    captures.append(value.clone())
+
+                attn.prepare(residual, fb, capture=capture_output)
+            hidden = attn.finish(partial, fb)
+            contribution = fb.residual_stream.pending
+            if completed:
+                hidden = fb.residual_stream.complete(hidden)
+            output = ffn.prepare(hidden, fb)
+            actual_residual = batch.written_residual(fb)
+            expected_output, expected_residual = pre_norm.forward_native(
+                post_norm.forward_native(saved_partial * 2), saved_residual
+            )
+            torch.testing.assert_close(output, expected_output)
+            torch.testing.assert_close(actual_residual, expected_residual)
+            self.assertIsNone(fb.residual_stream.pending)
+            self.assertIsNone(contribution.value)
+            self.assertIsNone(contribution.owed)
+            if calls == ["fused"]:
+                self.assertIs(output, partial)
+                self.assertIs(actual_residual, residual)
+                self.assertNotEqual(output.data_ptr(), actual_residual.data_ptr())
+            if capture:
+                self.assertEqual(len(captures), 1)
+                torch.testing.assert_close(captures[0], saved_residual)
+            stream_output = ffn.finish(actual_residual, fb)
+            self.assertIsNone(fb.residual_stream.pending)
+            self.assertIs(fb.residual_stream.residual, stream_output)
+            next_input = next_attn.prepare(stream_output, fb)
+            torch.testing.assert_close(next_input, actual_residual * 2)
+            self.assertIsNone(fb.residual_stream.pending)
+            self.assertIs(fb.residual_stream.residual, stream_output)
+        return calls
+
+    def test_fusion_consumes_sum_and_publishes_residual_once(self):
+        self.assertEqual(self._run_boundary(), ["fused"])
+
+    def test_inplace_fusion_keeps_auxiliary_capture_snapshot(self):
+        self.assertEqual(self._run_boundary(capture=True), ["fused"])
+
+    def test_completed_custom_and_subgroup_sums_keep_boundary_ownership(self):
+        for options, calls in (
+            ({"fused": False}, ["all_reduce"]),
+            ({"completed": True}, ["all_reduce"]),
+            ({"custom_sum": True}, ["custom"]),
+            ({"subgroup": True}, ["all_reduce"]),
+            ({"dtype": torch.float32}, ["all_reduce"]),
+            ({"noncontiguous": True}, ["all_reduce"]),
+        ):
+            with self.subTest(**options):
+                self.assertEqual(self._run_boundary(**options), calls)
 
 
 if __name__ == "__main__":
