@@ -601,8 +601,8 @@ void fused_experts_kernel_impl(
           /* lda   */ K,
           /* ldb   */ n_size,
           /* ldc   */ macro_n1);
-          if (!is_relu2) {
-          tinygemm_kernel(
+      if (!is_relu2) {
+        tinygemm_kernel(
             /* A     */ A,
             /* B     */ B1,
             /* C     */ C1,
@@ -636,6 +636,11 @@ void fused_experts_kernel_impl(
     } else if (act_func == CPUActMethod::gelu_and_mul) {
       for (int64_t m = 0; m < m_size; ++m) {
         gelu_and_mul_stub(ic1 + (output_m + m) * N + output_n, C0 + m * macro_n1, C1 + m * macro_n1, n_size);
+      }
+    } else if (act_func == CPUActMethod::silu_and_mul_clamp) {
+      for (int64_t m = 0; m < m_size; ++m) {
+        silu_and_mul_clamp_stub(
+            ic1 + (output_m + m) * N + output_n, C0 + m * macro_n1, C1 + m * macro_n1, n_size, limit);
       }
     } else if (act_func == CPUActMethod::swiglu) {
       for (int64_t m = 0; m < m_size; ++m) {
